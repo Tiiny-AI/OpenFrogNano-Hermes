@@ -1,58 +1,21 @@
-"""
-Process Registry -- In-memory registry for managed background processes.
-
-Tracks processes spawned via terminal(background=true), providing:
-  - Output buffering (rolling 200KB window)
-  - Status polling and log retrieval
-  - Blocking wait with interrupt support
-  - Process killing
-  - Crash recovery via JSON checkpoint file
-  - Session-scoped tracking for gateway reset protection
-
-Background processes execute THROUGH the environment interface -- nothing
-runs on the host machine unless TERMINAL_ENV=local. For Docker, Singularity,
-Modal, Daytona, and SSH backends, the command runs inside the sandbox.
-
-Usage:
-    from tools.process_registry import process_registry
-
-    # Spawn a background process (called from terminal_tool)
-    session = process_registry.spawn(env, "pytest -v", task_id="task_123")
-
-    # Poll for status
-    result = process_registry.poll(session.id)
-
-    # Block until done
-    result = process_registry.wait(session.id, timeout=300)
-
-    # Kill it
-    process_registry.kill(session.id)
-"""
+"""Track background commands inside per-episode Docker workspaces."""
 
 import json
 import logging
 import os
-import platform
 import shlex
-import signal
-import subprocess
 import threading
 import time
 import uuid
 
-_IS_WINDOWS = platform.system() == "Windows"
-from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
-from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from hermes_cli.config import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
 
 # Checkpoint file for crash recovery (gateway only)
-CHECKPOINT_PATH = get_hermes_home() / "processes.json"
 
 # Limits
 MAX_OUTPUT_CHARS = 200_000      # 200KB rolling output buffer
@@ -95,19 +58,15 @@ class ProcessSession:
     task_id: str = ""                           # Task/sandbox isolation key
     session_key: str = ""                       # Gateway session key (for reset protection)
     pid: Optional[int] = None                   # OS process ID
-    process: Optional[subprocess.Popen] = None  # Popen handle (local only)
     env_ref: Any = None                         # Reference to the environment object
     cwd: Optional[str] = None                   # Working directory
     started_at: float = 0.0                     # time.time() of spawn (wall clock)
-    host_start_time: Optional[int] = None       # kernel start ticks (/proc/<pid>/stat f22) — PID-reuse guard
     exited: bool = False                        # Whether the process has finished
     exit_code: Optional[int] = None             # Exit code (None if still running)
     completion_reason: str = "exited"           # exited|killed|lost|failed_start|already_exited
     termination_source: str = ""                # process.kill|kill_all|backend_lost|failed_start
     output_buffer: str = ""                     # Rolling output (last MAX_OUTPUT_CHARS)
     max_output_chars: int = MAX_OUTPUT_CHARS
-    detached: bool = False                      # True if recovered from crash (no pipe)
-    pid_scope: str = "host"                     # "host" for local/PTY PIDs, "sandbox" for env-local PIDs
     # Watcher/notification metadata (persisted for crash recovery)
     watcher_platform: str = ""
     watcher_chat_id: str = ""
@@ -136,7 +95,6 @@ class ProcessSession:
     _completion_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reader_thread: Optional[threading.Thread] = field(default=None, repr=False)
-    _pty: Any = field(default=None, repr=False)  # ptyprocess handle (when use_pty=True)
 
 
 class ProcessRegistry:
@@ -448,232 +406,6 @@ class ProcessRegistry:
         return admit
 
     @staticmethod
-    def _is_host_pid_alive(pid: Optional[int]) -> bool:
-        """Best-effort liveness check for host-visible PIDs."""
-        if not pid:
-            return False
-        # ``os.kill(pid, 0)`` is NOT a no-op on Windows (bpo-14484) — use
-        # the cross-platform existence check.
-        from gateway.status import _pid_exists
-        return _pid_exists(pid)
-
-    @staticmethod
-    def _safe_host_start_time(pid: Optional[int]) -> Optional[int]:
-        """Kernel start ticks for a host PID, or None when unavailable."""
-        if not pid:
-            return None
-        try:
-            from gateway.status import get_process_start_time
-            return get_process_start_time(pid)
-        except Exception:
-            return None
-
-    @classmethod
-    def _host_pid_is_ours(cls, pid: Optional[int], expected_start: Optional[int]) -> bool:
-        """True only if ``pid`` is alive AND still the process we spawned.
-
-        The kernel recycles PID/PGID numbers once a process exits and is reaped,
-        so a stored PID can later name an *unrelated* process — observed in the
-        wild as a recycled number landing on a desktop browser's session leader,
-        which our tree-kill then SIGTERMs (Firefox dying at irregular intervals).
-        We compare the kernel start time captured at spawn against the live one;
-        a mismatch means the number was recycled and must never be signalled.
-
-        When no baseline was captured (legacy checkpoints, or platforms without
-        ``/proc``) we degrade to a bare liveness check rather than refusing to
-        act, preserving prior best-effort behaviour.
-        """
-        if not cls._is_host_pid_alive(pid):
-            return False
-        if expected_start is None:
-            return True
-        return cls._safe_host_start_time(pid) == expected_start
-
-    def _refresh_detached_session(self, session: Optional[ProcessSession]) -> Optional[ProcessSession]:
-        """Update recovered host-PID sessions when the underlying process has exited."""
-        if session is None or session.exited or not session.detached or session.pid_scope != "host":
-            return session
-
-        # Identity-aware liveness: a recycled PID (alive but a different process
-        # than we spawned) must be treated as "our process exited", so it is
-        # moved to finished and can never be tree-killed by a later kill().
-        if self._host_pid_is_ours(session.pid, session.host_start_time):
-            return session
-
-        with session._lock:
-            if session.exited:
-                return session
-            session.exited = True
-            # Recovered sessions no longer have a waitable handle, so the real
-            # exit code is unavailable once the original process object is gone.
-            session.exit_code = None
-
-        self._move_to_finished(session)
-        return session
-
-    @staticmethod
-    def _proc_alive(proc) -> bool:
-        """True if a psutil.Process is running and not a zombie.
-
-        A zombie is already dead (just unreaped), so there's nothing to SIGKILL.
-        """
-        try:
-            import psutil
-            if not proc.is_running():
-                return False
-            return proc.status() != psutil.STATUS_ZOMBIE
-        except Exception:
-            return False
-
-    @staticmethod
-    def _daemon_term_grace_seconds() -> float:
-        """Grace window (s) between SIGTERM and escalated SIGKILL.
-
-        Read from ``terminal.daemon_term_grace_seconds`` in config.yaml; floored
-        at 0 (0 disables escalation). Falls back to the DEFAULT_CONFIG value if
-        config is unreadable, so callers always get a sane number.
-        """
-        try:
-            from hermes_cli.config import read_raw_config, cfg_get, DEFAULT_CONFIG
-            cfg = read_raw_config()
-            val = cfg_get(cfg, "terminal", "daemon_term_grace_seconds")
-            if val is None:
-                val = DEFAULT_CONFIG["terminal"]["daemon_term_grace_seconds"]
-            return max(float(val), 0.0)
-        except Exception:
-            return 2.0
-
-    @classmethod
-    def _terminate_host_pid(cls, pid: int, expected_start: Optional[int] = None) -> None:
-        """Terminate a host-visible PID and its descendants.
-
-        ``expected_start`` is the kernel start time captured when we spawned the
-        process. When provided, it is re-validated against the live PID before
-        any signal is sent; a mismatch (or a dead PID) means the number was
-        recycled onto an unrelated process and we refuse to touch it, so a stale
-        background-session PID can never tree-kill a browser or other stranger.
-
-        POSIX: walks the process tree with ``psutil`` and SIGTERMs
-        children before the parent so subprocess trees (e.g. Chromium
-        renderers/GPU helpers spawned by an ``agent-browser`` daemon)
-        don't get reparented to init and survive cleanup.  After a bounded
-        grace window (``terminal.daemon_term_grace_seconds``) any tree member
-        that ignored SIGTERM — a daemon stalled in its signal handler — is
-        escalated to SIGKILL so it can't leak indefinitely.  Set the grace to
-        0 to disable escalation (SIGTERM only).
-
-        Windows: shells out to ``taskkill /PID <pid> /T /F``. This is
-        the documented Microsoft primitive for tree-kill and matches the
-        existing convention in ``gateway.status.terminate_pid``.  ``/F`` is
-        already a hard kill, so no separate escalation step is needed.  We
-        can't reuse the POSIX psutil path on Windows because:
-
-          1. Windows doesn't maintain a Unix-style process tree —
-             ``psutil.Process.children(recursive=True)`` walks PPID
-             links that go stale when intermediate processes exit, so
-             enumeration is best-effort and misses orphaned descendants.
-          2. ``psutil.Process.terminate()`` on Windows is
-             ``TerminateProcess()`` which kills only the target handle
-             and is a hard kill — there is no Windows equivalent of a
-             SIGTERM that cascades through a process group. (See the
-             warning in ``gateway/status.py::terminate_pid``: "os.kill
-             with SIGTERM is not equivalent to a tree-killing hard stop"
-             on Windows.) Headless Chromium has no GUI window, so the
-             softer ``taskkill /T`` without ``/F`` won't reach it either.
-
-        ``psutil`` is a hard dependency (see ``pyproject.toml``); the
-        bare-``os.kill`` fallback covers OSError / PermissionError on
-        POSIX and a missing ``taskkill.exe`` on Windows (effectively
-        unreachable on real Windows installs, but cheap insurance).
-        """
-        if expected_start is not None and not cls._host_pid_is_ours(pid, expected_start):
-            # PID was recycled (start time changed) or is gone — never signal a
-            # stranger. A leaked orphan is strictly preferable to killing e.g.
-            # a browser whose session leader reused this dead session's PID.
-            logger.warning(
-                "Refusing to terminate host pid %d: start-time mismatch — "
-                "PID was recycled onto an unrelated process.", pid,
-            )
-            return
-        if _IS_WINDOWS:
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True,
-                    text=True, encoding='utf-8', errors='replace',
-                    timeout=10,
-                    creationflags=windows_hide_flags(),
-                    stdin=subprocess.DEVNULL,
-                )
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except (OSError, ProcessLookupError, PermissionError):
-                    pass
-            return
-
-        import psutil
-        try:
-            parent = psutil.Process(pid)
-        except psutil.NoSuchProcess:
-            return
-        except (OSError, PermissionError):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except (OSError, ProcessLookupError, PermissionError):
-                pass
-            return
-
-        # Snapshot the whole tree (children before parent) and SIGTERM each.
-        try:
-            targets = parent.children(recursive=True)
-        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            targets = []
-        targets.append(parent)
-
-        for proc in targets:
-            try:
-                proc.terminate()
-            except psutil.NoSuchProcess:
-                pass
-            except (psutil.AccessDenied, OSError):
-                pass
-
-        # Escalate to SIGKILL for anything that ignored SIGTERM within the
-        # grace window — a daemon stalled in its signal handler would otherwise
-        # leak indefinitely.
-        grace = cls._daemon_term_grace_seconds()
-        if grace <= 0:
-            return
-        # Sleep out the grace window, then independently re-probe every target
-        # and SIGKILL any survivor.  We deliberately do NOT trust
-        # ``psutil.wait_procs``'s gone/alive partition here: it reaps via
-        # ``Process.wait()`` and can mis-partition when a target transitions
-        # through a zombie state or when reaping is racy across a parent/child
-        # tree, which left survivors un-killed.  A direct liveness re-probe is
-        # deterministic.
-        deadline = time.monotonic() + grace
-        while time.monotonic() < deadline:
-            if not any(cls._proc_alive(_p) for _p in targets):
-                break
-            time.sleep(0.05)
-        for proc in targets:
-            try:
-                if not cls._proc_alive(proc):
-                    continue
-                proc.kill()  # SIGKILL on POSIX
-                logger.info(
-                    "Escalated to SIGKILL for pid %d (ignored SIGTERM within "
-                    "%.1fs grace)", proc.pid, grace,
-                )
-            except psutil.NoSuchProcess:
-                pass
-            except (psutil.AccessDenied, OSError):
-                pass
-
-    # ----- Spawn -----
-
-    @staticmethod
     def _env_temp_dir(env: Any) -> str:
         """Return the writable sandbox temp dir for env-backed background tasks."""
         get_temp_dir = getattr(env, "get_temp_dir", None)
@@ -685,154 +417,6 @@ class ProcessRegistry:
             except Exception as exc:
                 logger.debug("Could not resolve environment temp dir: %s", exc)
         return "/tmp"
-
-    def spawn_local(
-        self,
-        command: str,
-        cwd: str = None,
-        task_id: str = "",
-        session_key: str = "",
-        env_vars: dict = None,
-        use_pty: bool = False,
-    ) -> ProcessSession:
-        """
-        Spawn a background process locally.
-
-        Only for TERMINAL_ENV=local. Other backends use spawn_via_env().
-
-        Args:
-            use_pty: If True, use a pseudo-terminal via ptyprocess for interactive
-                     CLI tools (Codex, Claude Code, Python REPL). Falls back to
-                     subprocess.Popen if ptyprocess is not installed.
-        """
-        # Guard against the `A && B &` subshell-wait trap (issue #68915).
-        # Bash parses ``A && B &`` as ``(A && B) &`` — a subshell that holds
-        # the stdout pipe open forever when B is a long-running server.
-        # The rewriter wraps it to ``A && { B & }`` so no subshell fork.
-        # Lazy import avoids circular dependency (terminal_tool imports this).
-        from tools.terminal_tool import _rewrite_compound_background as _rewrite_bg
-
-        safe_command = _rewrite_bg(command)
-
-        session = ProcessSession(
-            id=f"proc_{uuid.uuid4().hex[:12]}",
-            command=command,
-            task_id=task_id,
-            session_key=session_key,
-            cwd=_resolve_safe_cwd(cwd or os.getcwd()),
-            started_at=time.time(),
-        )
-
-        if use_pty:
-            # Try PTY mode for interactive CLI tools
-            try:
-                if _IS_WINDOWS:
-                    from winpty import PtyProcess as _PtyProcessCls
-                else:
-                    from ptyprocess import PtyProcess as _PtyProcessCls
-                user_shell = _find_shell()
-                pty_env = _sanitize_subprocess_env(os.environ, env_vars)
-                pty_env["PYTHONUNBUFFERED"] = "1"
-                pty_proc = _PtyProcessCls.spawn(
-                    [user_shell, "-lic", f"set +m; {safe_command}"],
-                    cwd=session.cwd,
-                    env=pty_env,
-                    dimensions=(30, 120),
-                )
-                session.pid = pty_proc.pid
-                session.host_start_time = self._safe_host_start_time(session.pid)
-                # Store the pty handle on the session for read/write
-                session._pty = pty_proc
-
-                # PTY reader thread
-                reader = threading.Thread(
-                    target=self._pty_reader_loop,
-                    args=(session,),
-                    daemon=True,
-                    name=f"proc-pty-reader-{session.id}",
-                )
-                session._reader_thread = reader
-                reader.start()
-
-                with self._lock:
-                    self._prune_if_needed()
-                    self._running[session.id] = session
-
-                self._write_checkpoint()
-                return session
-
-            except ImportError:
-                logger.warning("ptyprocess not installed, falling back to pipe mode")
-            except Exception as e:
-                logger.warning("PTY spawn failed (%s), falling back to pipe mode", e)
-
-        # Standard Popen path (non-PTY or PTY fallback)
-        # Use the user's login shell for consistency with LocalEnvironment --
-        # ensures rc files are sourced and user tools are available.
-        user_shell = _find_shell()
-        # Force unbuffered output for Python scripts so progress is visible
-        # during background execution (libraries like tqdm/datasets buffer when
-        # stdout is a pipe, hiding output from process(action="poll")).
-        bg_env = _sanitize_subprocess_env(os.environ, env_vars)
-        bg_env["PYTHONUNBUFFERED"] = "1"
-        _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
-
-        proc = subprocess.Popen(
-            [user_shell, "-lic", f"set +m; {safe_command}"],
-            text=True,
-            cwd=session.cwd,
-            env=bg_env,
-            encoding="utf-8",
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            **_popen_kwargs,
-        )
-
-        session.process = proc
-        session.pid = proc.pid
-        session.host_start_time = self._safe_host_start_time(session.pid)
-
-        try:
-            # Start output reader thread
-            reader = threading.Thread(
-                target=self._reader_loop,
-                args=(session,),
-                daemon=True,
-                name=f"proc-reader-{session.id}",
-            )
-            session._reader_thread = reader
-            reader.start()
-
-            with self._lock:
-                self._prune_if_needed()
-                self._running[session.id] = session
-
-            self._write_checkpoint()
-        except Exception:
-            # Post-Popen setup failed — kill the orphaned subprocess (and any
-            # descendants spawned via setsid) before re-raising so they do not
-            # leak as untracked background processes.
-            try:
-                if not _IS_WINDOWS:
-                    try:
-                        kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
-                        os.killpg(os.getpgid(proc.pid), kill_signal)  # windows-footgun: ok - guarded by _IS_WINDOWS above
-                    except (ProcessLookupError, PermissionError, OSError):
-                        proc.kill()
-                else:
-                    proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-            raise
-
-        return session
 
     def spawn_via_env(
         self,
@@ -862,7 +446,6 @@ class ProcessRegistry:
             cwd=cwd,
             started_at=time.time(),
             env_ref=env,
-            pid_scope="sandbox",
         )
 
         # Run the command in the sandbox with output capture
@@ -929,123 +512,9 @@ class ProcessRegistry:
             if not session.exited:
                 self._running[session.id] = session
 
-        if not session.exited:
-            self._write_checkpoint()
-
         return session
 
     # ----- Reader / Poller Threads -----
-
-    def _reader_loop(self, session: ProcessSession):
-        """Background thread: read stdout from a local Popen process.
-
-        IMPORTANT: avoid ``TextIOWrapper.read(4096)`` here. On pipes that call can
-        block until EOF (or a large buffer fills), which makes "live" output land
-        in one burst at process exit. ``buffer.read1(4096)`` yields incremental
-        chunks as bytes become available, then we decode to text.
-
-        Orphaned-pipe guard (issue #68915): when the user's command backgrounds
-        a long-lived process (``node server.js &``, ``sleep 300 &``), that
-        grandchild inherits the write end of our stdout pipe via ``fork()``.
-        The direct ``bash`` child exits promptly, but the pipe never reaches
-        EOF while the grandchild lives — so a blocking read would park this
-        thread forever, ``session.exited`` would never flip, and
-        ``notify_on_complete`` would never fire (``_reconcile_local_exit``
-        only runs lazily from poll()/wait(), which an autonomous notification
-        can't rely on). On POSIX we therefore ``select()`` with a short poll
-        interval and stop draining shortly after the direct child exits, even
-        if the pipe hasn't EOF'd — mirroring the foreground fix in
-        ``tools/environments/base.py::_wait_for_process`` (#8340). Windows
-        pipes don't support select(); the blocking path is kept there and the
-        lazy reconcile in poll()/wait() remains the safety net.
-        """
-        first_chunk = True
-
-        def _append_chunk(chunk: str):
-            nonlocal first_chunk
-            if first_chunk:
-                chunk = self._clean_shell_noise(chunk)
-                first_chunk = False
-            with session._lock:
-                session.output_buffer += chunk
-                if len(session.output_buffer) > session.max_output_chars:
-                    session.output_buffer = session.output_buffer[-session.max_output_chars:]
-            self._check_watch_patterns(session, chunk)
-            self._emit_output(session, chunk)
-
-        try:
-            proc = session.process
-            if proc is None or proc.stdout is None:
-                return
-            stdout = proc.stdout
-
-            raw_read = getattr(getattr(stdout, "buffer", None), "read1", None)
-
-            # Resolve a real OS fd for the select() path. Mocked streams
-            # (unit tests, adapters) may lack fileno() — fall back to the
-            # historical blocking loop for those.
-            fd = None
-            if raw_read is not None and not _IS_WINDOWS:
-                fileno = getattr(stdout, "fileno", None)
-                try:
-                    candidate = fileno() if callable(fileno) else None
-                except Exception:
-                    candidate = None
-                if isinstance(candidate, int) and candidate >= 0:
-                    fd = candidate
-
-            if fd is not None:
-                import select as _select
-
-                idle_after_exit = 0
-                while True:
-                    try:
-                        ready, _, _ = _select.select([fd], [], [], 0.2)
-                    except (ValueError, OSError):
-                        break  # fd already closed
-                    if ready:
-                        raw = raw_read(4096)
-                        if not raw:
-                            break  # true EOF — all writers closed
-                        _append_chunk(raw.decode("utf-8", errors="replace"))
-                        idle_after_exit = 0
-                    elif proc.poll() is not None:
-                        # Direct child is gone and the pipe was idle for
-                        # ~200ms. Give it a few more cycles to catch any
-                        # buffered tail, then stop — otherwise we would wait
-                        # forever on a pipe held open by an orphaned
-                        # grandchild (issue #68915).
-                        idle_after_exit += 1
-                        if idle_after_exit >= 3:
-                            break
-            else:
-                while True:
-                    if raw_read is not None:
-                        raw = raw_read(4096)
-                        if not raw:
-                            break
-                        chunk = raw.decode("utf-8", errors="replace")
-                    else:
-                        # Fallback for mocked/alternate streams without a buffered raw
-                        # interface. This may be less "live", but keeps compatibility.
-                        chunk = stdout.read(4096)
-                        if not chunk:
-                            break
-
-                    _append_chunk(chunk)
-        except Exception as e:
-            logger.debug("Process stdout reader ended: %s", e)
-        finally:
-            # Always reap the child to prevent zombie processes.
-            try:
-                session.process.wait(timeout=5)
-            except Exception as e:
-                logger.debug("Process wait timed out or failed: %s", e)
-            session.exited = True
-            if session.completion_reason != "killed":
-                session.exit_code = session.process.returncode
-                session.completion_reason = "exited"
-            self._move_to_finished(session)
 
     def _env_poller_loop(
         self, session: ProcessSession, env: Any, log_path: str, pid_path: str, exit_path: str
@@ -1105,40 +574,6 @@ class ProcessRegistry:
                 self._move_to_finished(session)
                 return
 
-    def _pty_reader_loop(self, session: ProcessSession):
-        """Background thread: read output from a PTY process."""
-        pty = session._pty
-        try:
-            while pty.isalive():
-                try:
-                    chunk = pty.read(4096)
-                    if chunk:
-                        # ptyprocess returns bytes
-                        text = chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace")
-                        with session._lock:
-                            session.output_buffer += text
-                            if len(session.output_buffer) > session.max_output_chars:
-                                session.output_buffer = session.output_buffer[-session.max_output_chars:]
-                        self._check_watch_patterns(session, text)
-                        self._emit_output(session, text)
-                except EOFError:
-                    break
-                except Exception:
-                    break
-        except Exception as e:
-            logger.debug("PTY stdout reader ended: %s", e)
-
-        # Process exited
-        try:
-            pty.wait()
-        except Exception as e:
-            logger.debug("PTY wait timed out or failed: %s", e)
-        session.exited = True
-        if session.completion_reason != "killed":
-            session.exit_code = pty.exitstatus if hasattr(pty, 'exitstatus') else -1
-            session.completion_reason = "exited"
-        self._move_to_finished(session)
-
     def _move_to_finished(self, session: ProcessSession):
         """Move a session from running to finished.
 
@@ -1150,7 +585,6 @@ class ProcessRegistry:
             was_running = self._running.pop(session.id, None) is not None
             self._finished[session.id] = session
         session._completion_event.set()
-        self._write_checkpoint()
 
         # Only enqueue completion notification on the FIRST move.  Without
         # this guard, kill_process() and the reader thread can both call
@@ -1200,11 +634,6 @@ class ProcessRegistry:
             session = self._running.get(session_id) or self._finished.get(session_id)
         if session is None:
             return False
-        # Refresh detached/remote state so .exited is current.
-        try:
-            self._refresh_detached_session(session)
-        except Exception:
-            pass
         if session.exited:
             return False
         # Watch-pattern process: the trigger is a pattern match, not exit.
@@ -1323,81 +752,7 @@ class ProcessRegistry:
         """Get a session by ID (running or finished)."""
         with self._lock:
             session = self._running.get(session_id) or self._finished.get(session_id)
-        return self._refresh_detached_session(session)
-
-    def _reconcile_local_exit(self, session: "ProcessSession") -> None:
-        """Reconcile session.exited against the real child process state.
-
-        The reader thread (`_reader_loop`) sets `session.exited = True` only
-        in its `finally` block, which runs when `stdout.read()` returns EOF.
-        If the direct `Popen` child has exited but a descendant process (e.g.
-        a daemon spawned by `hermes update` restarting the gateway) is still
-        holding the stdout pipe open, the reader blocks forever and poll()
-        keeps returning "running" indefinitely (issue #17327 — 74 polls over
-        7 minutes on Feishu).
-
-        This helper closes that window: when `session.exited` is still False
-        but the direct child's `Popen.poll()` reports an exit code, drain any
-        readable bytes non-blocking and flip `session.exited`. The orphaned
-        reader thread remains stuck on its blocking `read()` but is a daemon
-        thread and will be reaped with the process.
-
-        Safe no-op on sessions without a local `Popen` (env/PTY), already-
-        exited sessions, and detached-recovered sessions.
-        """
-        if session is None or session.exited:
-            return
-        proc = getattr(session, "process", None)
-        if proc is None:
-            return
-        try:
-            rc = proc.poll()
-        except Exception:
-            return
-        if rc is None:
-            return  # Direct child still running — reader block is legitimate.
-
-        # Direct child exited. Try to drain any bytes the reader hasn't
-        # consumed yet. This is best-effort: if the pipe is held open by a
-        # descendant, the non-blocking read returns what's immediately
-        # available and we stop.
-        drained = ""
-        stdout = getattr(proc, "stdout", None)
-        if stdout is not None and not _IS_WINDOWS:
-            try:
-                import fcntl
-                fd = stdout.fileno()
-                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-                fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-                try:
-                    chunk = stdout.read()
-                    if chunk:
-                        drained = chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace")
-                except (BlockingIOError, OSError, ValueError):
-                    pass
-                finally:
-                    try:
-                        fcntl.fcntl(fd, fcntl.F_SETFL, flags)
-                    except Exception:
-                        pass
-            except Exception as e:
-                logger.debug("Non-blocking drain failed for %s: %s", session.id, e)
-
-        with session._lock:
-            if drained:
-                session.output_buffer += drained
-                if len(session.output_buffer) > session.max_output_chars:
-                    session.output_buffer = session.output_buffer[-session.max_output_chars:]
-            session.exited = True
-            if session.completion_reason != "killed":
-                session.exit_code = rc
-                session.completion_reason = "exited"
-        logger.info(
-            "Reconciled session %s: direct child exited with code %s but reader "
-            "was still blocked (orphaned pipe). Flipped to exited.",
-            session.id, rc,
-        )
-        self._move_to_finished(session)
+        return session
 
     def poll(self, session_id: str) -> dict:
         """Check status and get new output for a background process."""
@@ -1409,7 +764,6 @@ class ProcessRegistry:
 
         # Reconcile against real child state before reading session.exited.
         # Guards against orphaned-pipe reader hangs (issue #17327).
-        self._reconcile_local_exit(session)
 
         with session._lock:
             output_preview = strip_ansi(session.output_buffer[-1000:]) if session.output_buffer else ""
@@ -1437,9 +791,6 @@ class ProcessRegistry:
             # without affecting the gateway/tui watchers, which only consult
             # _completion_consumed.
             self._poll_observed.add(session_id)
-        if session.detached:
-            result["detached"] = True
-            result["note"] = "Process recovered after restart -- output history unavailable"
         return result
 
     def read_log(self, session_id: str, offset: int = 0, limit: int = 200) -> dict:
@@ -1518,13 +869,11 @@ class ProcessRegistry:
         deadline = time.monotonic() + effective_timeout
 
         while time.monotonic() < deadline:
-            session = self._refresh_detached_session(session)
             if session is None:
                 return {"status": "not_found", "error": f"No process with ID {session_id}"}
             # Reconcile against real child state — guards against orphaned-
             # pipe reader hangs where the reader is blocked but the direct
             # child has already exited (issue #17327).
-            self._reconcile_local_exit(session)
             if session.exited:
                 self._completion_consumed.add(session_id)
                 result = {
@@ -1604,50 +953,9 @@ class ProcessRegistry:
 
         # Kill via PTY, Popen (local), or env execute (non-local)
         try:
-            if session._pty:
-                # PTY process -- terminate via ptyprocess
-                try:
-                    session._pty.terminate(force=True)
-                except Exception:
-                    if session.pid:
-                        os.kill(session.pid, signal.SIGTERM)
-            elif session.process:
-                # Local process -- kill the process tree. On Windows this
-                # must be taskkill /T /F; Popen.terminate() only kills the
-                # shell wrapper and leaves Git Bash descendants behind.
-                self._terminate_host_pid(session.process.pid, session.host_start_time)
-            elif session.env_ref and session.pid:
-                # Non-local -- kill inside sandbox
-                session.env_ref.execute(f"kill {session.pid} 2>/dev/null", timeout=5)
-            elif session.detached and session.pid_scope == "host" and session.pid:
-                # Identity check, not bare liveness: if the PID is gone OR was
-                # recycled onto an unrelated process, treat our process as
-                # exited and never tree-kill the stranger.
-                if not self._host_pid_is_ours(session.pid, session.host_start_time):
-                    with session._lock:
-                        session.exited = True
-                        session.exit_code = None
-                        output = strip_ansi(session.output_buffer[-2000:])
-                    if consume_output:
-                        self._completion_consumed.add(session_id)
-                    self._move_to_finished(session)
-                    return {
-                        "status": "already_exited",
-                        "exit_code": session.exit_code,
-                        "output": output,
-                    }
-                self._terminate_host_pid(session.pid, session.host_start_time)
-            else:
-                return {
-                    "status": "error",
-                    "error": (
-                        "Recovered process cannot be killed after restart because "
-                        "its original runtime handle is no longer available"
-                    ),
-                }
-            # Capture output before marking consumed, then mark consumed before
-            # exposing ``exited`` to watcher tasks. This closes the delayed
-            # notification race without discarding the terminal transcript.
+            if session.env_ref is None or not session.pid:
+                return {"status": "error", "error": "Docker process handle is unavailable"}
+            session.env_ref.execute(f"kill {session.pid} 2>/dev/null", timeout=5)
             with session._lock:
                 output = strip_ansi(session.output_buffer[-2000:])
                 if consume_output:
@@ -1657,7 +965,6 @@ class ProcessRegistry:
                 session.completion_reason = "killed"
                 session.termination_source = source
             self._move_to_finished(session)
-            self._write_checkpoint()
             return {
                 "status": "killed",
                 "session_id": session.id,
@@ -1665,95 +972,6 @@ class ProcessRegistry:
                 "termination_source": session.termination_source,
                 "output": output,
             }
-        except Exception as e:
-            return {"status": "error", "error": str(e)}
-
-    def write_stdin(self, session_id: str, data: str) -> dict:
-        """Send raw data to a running process's stdin (no newline appended)."""
-        session = self.get(session_id)
-        if session is None:
-            return {"status": "not_found", "error": f"No process with ID {session_id}"}
-        if session.exited:
-            return {"status": "already_exited", "error": "Process has already finished"}
-
-        # PTY mode -- write through pty handle.
-        if hasattr(session, '_pty') and session._pty:
-            try:
-                # pywinpty expects str on Windows; ptyprocess expects bytes on POSIX.
-                if _IS_WINDOWS:
-                    pty_data = data.decode("utf-8") if isinstance(data, bytes) else str(data)
-                else:
-                    pty_data = data.encode("utf-8") if isinstance(data, str) else data
-                session._pty.write(pty_data)
-                return {"status": "ok", "bytes_written": len(data)}
-            except Exception as e:
-                return {"status": "error", "error": str(e)}
-
-        # Popen mode -- write through stdin pipe
-        if not session.process or not session.process.stdin:
-            return {"status": "error", "error": "Process stdin not available (non-local backend or stdin closed)"}
-        try:
-            session.process.stdin.write(data)
-            session.process.stdin.flush()
-            return {"status": "ok", "bytes_written": len(data)}
-        except Exception as e:
-            return {"status": "error", "error": str(e)}
-
-    def submit_stdin(self, session_id: str, data: str = "") -> dict:
-        """Send data + newline to a running process's stdin (like pressing Enter)."""
-        return self.write_stdin(session_id, data + "\n")
-
-    def request_close_terminal(self, session_id: str) -> dict:
-        """Ask the desktop GUI to close the read-only terminal tab mirroring this
-        background process.
-
-        This does NOT kill the process — it only drops the view. Output keeps
-        streaming into the (capped) buffer and the user can reopen the tab from
-        the status stack. Desktop-only: returns an error if no UI close sink is
-        wired (e.g. CLI / messaging)."""
-        sink = self.on_close
-        if sink is None:
-            return {
-                "status": "error",
-                "error": "close_terminal is only available in the Hermes desktop app.",
-            }
-        # The session may already be finished (or pruned) — the tab can still
-        # linger and be closed, so a missing session is not an error here.
-        session = self.get(session_id)
-        try:
-            sink(session, session_id)
-        except Exception as e:
-            return {"status": "error", "error": str(e)}
-        return {
-            "status": "ok",
-            "closed": session_id,
-            "note": (
-                "Closed the read-only terminal tab. The process was not killed; "
-                "its output remains available and the user can reopen the tab "
-                "from the status stack."
-            ),
-        }
-
-    def close_stdin(self, session_id: str) -> dict:
-        """Close a running process's stdin / send EOF without killing the process."""
-        session = self.get(session_id)
-        if session is None:
-            return {"status": "not_found", "error": f"No process with ID {session_id}"}
-        if session.exited:
-            return {"status": "already_exited", "error": "Process has already finished"}
-
-        if hasattr(session, '_pty') and session._pty:
-            try:
-                session._pty.sendeof()
-                return {"status": "ok", "message": "EOF sent"}
-            except Exception as e:
-                return {"status": "error", "error": str(e)}
-
-        if not session.process or not session.process.stdin:
-            return {"status": "error", "error": "Process stdin not available (non-local backend or stdin closed)"}
-        try:
-            session.process.stdin.close()
-            return {"status": "ok", "message": "stdin closed"}
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
@@ -1784,7 +1002,6 @@ class ProcessRegistry:
         with self._lock:
             all_sessions = list(self._running.values()) + list(self._finished.values())
 
-        all_sessions = [self._refresh_detached_session(s) for s in all_sessions]
 
         if task_id or session_key:
             all_sessions = [
@@ -1820,8 +1037,6 @@ class ProcessRegistry:
                 entry["notify_on_complete"] = True
             if s.exited:
                 entry["exit_code"] = s.exit_code
-            if s.detached:
-                entry["detached"] = True
             result.append(entry)
         return result
 
@@ -1829,12 +1044,6 @@ class ProcessRegistry:
 
     def has_active_processes(self, task_id: str) -> bool:
         """Check if there are active (running) processes for a task_id."""
-        with self._lock:
-            sessions = list(self._running.values())
-
-        for session in sessions:
-            self._refresh_detached_session(session)
-
         with self._lock:
             return any(
                 s.task_id == task_id and not s.exited
@@ -1858,12 +1067,6 @@ class ProcessRegistry:
                 seconds.  ``None`` retains the legacy behaviour (any running
                 process blocks).
         """
-        with self._lock:
-            sessions = list(self._running.values())
-
-        for session in sessions:
-            self._refresh_detached_session(session)
-
         now = time.time()
         with self._lock:
             return any(
@@ -1881,12 +1084,6 @@ class ProcessRegistry:
         must not be suspended, or the process is lost. Refreshes detached
         sessions first so a finished-but-unreaped process reads as inactive.
         """
-        with self._lock:
-            sessions = list(self._running.values())
-
-        for session in sessions:
-            self._refresh_detached_session(session)
-
         with self._lock:
             return any(not s.exited for s in self._running.values())
 
@@ -1945,141 +1142,6 @@ class ProcessRegistry:
             self._poll_observed -= stale_polls
 
     # ----- Checkpoint (crash recovery) -----
-
-    def _write_checkpoint(self):
-        """Write running process metadata to checkpoint file atomically."""
-        try:
-            with self._lock:
-                entries = []
-                for s in self._running.values():
-                    if not s.exited:
-                        # Lazily backfill the kernel start time for host PIDs so
-                        # recovery after restart can detect PID recycling even
-                        # for sessions spawned before this field existed.
-                        if s.host_start_time is None and s.pid_scope == "host" and s.pid:
-                            s.host_start_time = self._safe_host_start_time(s.pid)
-                        entries.append({
-                            "session_id": s.id,
-                            "command": s.command,
-                            "pid": s.pid,
-                            "pid_scope": s.pid_scope,
-                            "host_start_time": s.host_start_time,
-                            "cwd": s.cwd,
-                            "started_at": s.started_at,
-                            "task_id": s.task_id,
-                            "session_key": s.session_key,
-                            "watcher_platform": s.watcher_platform,
-                            "watcher_chat_id": s.watcher_chat_id,
-                            "watcher_user_id": s.watcher_user_id,
-                            "watcher_user_name": s.watcher_user_name,
-                            "watcher_thread_id": s.watcher_thread_id,
-                            "watcher_message_id": s.watcher_message_id,
-                            "watcher_interval": s.watcher_interval,
-                            "notify_on_complete": s.notify_on_complete,
-                            "watch_patterns": s.watch_patterns,
-                        })
-            
-            # Atomic write to avoid corruption on crash
-            from utils import atomic_json_write
-            atomic_json_write(CHECKPOINT_PATH, entries)
-        except Exception as e:
-            logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
-
-    def recover_from_checkpoint(self) -> int:
-        """
-        On gateway startup, probe PIDs from checkpoint file.
-
-        Returns the number of processes recovered as detached.
-        """
-        if not CHECKPOINT_PATH.exists():
-            return 0
-
-        try:
-            entries = json.loads(CHECKPOINT_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            return 0
-
-        recovered = 0
-        for entry in entries:
-            pid = entry.get("pid")
-            if not pid:
-                continue
-
-            pid_scope = entry.get("pid_scope", "host")
-            if pid_scope != "host":
-                # Sandbox-backed processes keep only in-sandbox PIDs in the
-                # checkpoint, which are not meaningful to the restarted host
-                # process once the original environment handle is gone.
-                logger.info(
-                    "Skipping recovery for non-host process: %s (pid=%s, scope=%s)",
-                    entry.get("command", "unknown")[:60],
-                    pid,
-                    pid_scope,
-                )
-                continue
-
-            # The PID must be alive AND still the same process we spawned. A
-            # bare liveness check is unsafe: across a restart (especially a
-            # reboot or long uptime) the kernel may have recycled this number
-            # onto an unrelated process — adopting it would let a later kill or
-            # watcher tree-kill a stranger (e.g. a browser). Re-validate the
-            # kernel start time recorded in the checkpoint.
-            recorded_start = entry.get("host_start_time")
-            if not self._host_pid_is_ours(pid, recorded_start):
-                if self._is_host_pid_alive(pid):
-                    logger.info(
-                        "Not recovering session %s: pid %d is alive but its "
-                        "start time no longer matches — PID was recycled onto "
-                        "an unrelated process; refusing to adopt it.",
-                        entry.get("session_id", "?"), pid,
-                    )
-                continue
-
-            session = ProcessSession(
-                id=entry["session_id"],
-                command=entry.get("command", "unknown"),
-                task_id=entry.get("task_id", ""),
-                session_key=entry.get("session_key", ""),
-                pid=pid,
-                host_start_time=recorded_start,
-                pid_scope=pid_scope,
-                cwd=entry.get("cwd"),
-                started_at=entry.get("started_at", time.time()),
-                detached=True,  # Can't read output, but can report status + kill
-                watcher_platform=entry.get("watcher_platform", ""),
-                watcher_chat_id=entry.get("watcher_chat_id", ""),
-                watcher_user_id=entry.get("watcher_user_id", ""),
-                watcher_user_name=entry.get("watcher_user_name", ""),
-                watcher_thread_id=entry.get("watcher_thread_id", ""),
-                watcher_message_id=entry.get("watcher_message_id", ""),
-                watcher_interval=entry.get("watcher_interval", 0),
-                notify_on_complete=entry.get("notify_on_complete", False),
-                watch_patterns=entry.get("watch_patterns", []),
-            )
-            with self._lock:
-                self._running[session.id] = session
-            recovered += 1
-            logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], pid)
-
-            # Re-enqueue watcher so gateway can resume notifications
-            if session.watcher_interval > 0:
-                self.pending_watchers.append({
-                    "session_id": session.id,
-                    "check_interval": session.watcher_interval,
-                    "session_key": session.session_key,
-                    "platform": session.watcher_platform,
-                    "chat_id": session.watcher_chat_id,
-                    "user_id": session.watcher_user_id,
-                    "user_name": session.watcher_user_name,
-                    "thread_id": session.watcher_thread_id,
-                    "message_id": session.watcher_message_id,
-                    "notify_on_complete": session.notify_on_complete,
-                })
-
-        self._write_checkpoint()
-
-        return recovered
-
 
 # Module-level singleton
 process_registry = ProcessRegistry()
@@ -2302,28 +1364,18 @@ from tools.registry import registry, tool_error
 
 PROCESS_SCHEMA = {
     "name": "process",
-    "description": (
-        "Manage background processes started with terminal(background=true). "
-        "Actions: 'list' (show all), 'poll' (check status + new output), "
-        "'log' (full output with pagination), 'wait' (block until done or timeout), "
-        "'kill' (terminate), 'write' (send raw stdin data without newline), "
-        "'submit' (send data + Enter, for answering prompts), 'close' (close stdin/send EOF)."
-    ),
+    "description": "List, poll, log, wait for or stop background commands in this task's Docker workspace.",
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "poll", "log", "wait", "kill", "write", "submit", "close"],
+                "enum": ["list", "poll", "log", "wait", "kill"],
                 "description": "Action to perform on background processes"
             },
             "session_id": {
                 "type": "string",
                 "description": "Process session ID (from terminal background output). Required for all actions except 'list'."
-            },
-            "data": {
-                "type": "string",
-                "description": "Text to send to process stdin (for 'write' and 'submit' actions)"
             },
             "timeout": {
                 "type": "integer",
@@ -2371,27 +1423,22 @@ def _redact_process_result(result: dict) -> dict:
 
 
 def _handle_process(args, **kw):
-    task_id = kw.get("task_id")
+    task_id = kw.get("task_id") or "default"
     action = args.get("action", "")
     # Coerce to string — some models send session_id as an integer
     session_id = str(args.get("session_id", "")) if args.get("session_id") is not None else ""
 
     if action == "list":
-        # Surface session-scoped background processes (e.g. a forgotten
-        # preview server) in addition to this task's own — they share the
-        # gateway session_key and can block session reset (#29177).
-        try:
-            from tools.approval import get_current_session_key
-            session_key = get_current_session_key(default="") or ""
-        except Exception:
-            session_key = ""
         return json.dumps(
-            {"processes": process_registry.list_sessions(task_id=task_id, session_key=session_key or None)},
+            {"processes": process_registry.list_sessions(task_id=task_id)},
             ensure_ascii=False,
         )
-    elif action in {"poll", "log", "wait", "kill", "write", "submit", "close"}:
+    elif action in {"poll", "log", "wait", "kill"}:
         if not session_id:
             return tool_error(f"session_id is required for {action}")
+        session = process_registry.get(session_id)
+        if session is None or session.task_id != task_id:
+            return tool_error("Unknown process session")
         if action == "poll":
             return json.dumps(_redact_process_result(process_registry.poll(session_id)), ensure_ascii=False)
         elif action == "log":
@@ -2404,13 +1451,7 @@ def _handle_process(args, **kw):
                 _redact_process_result(process_registry.kill_process(session_id)),
                 ensure_ascii=False,
             )
-        elif action == "write":
-            return json.dumps(process_registry.write_stdin(session_id, str(args.get("data", ""))), ensure_ascii=False)
-        elif action == "submit":
-            return json.dumps(process_registry.submit_stdin(session_id, str(args.get("data", ""))), ensure_ascii=False)
-        elif action == "close":
-            return json.dumps(process_registry.close_stdin(session_id), ensure_ascii=False)
-    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close")
+    return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill")
 
 
 registry.register(
@@ -2418,5 +1459,4 @@ registry.register(
     toolset="terminal",
     schema=PROCESS_SCHEMA,
     handler=_handle_process,
-    emoji="⚙️",
 )

@@ -23,10 +23,10 @@ dependencies = [
     "psutil>=6,<8",
     "prompt-toolkit>=3,<4",
     "ruamel.yaml>=0.18,<0.19",
-    "ptyprocess>=0.7,<1; sys_platform != 'win32'",
 ]
 [project.optional-dependencies]
 test = ["pytest>=8,<9"]
+swe = ["openfrognano-swe-sandbox"]
 
 [project.scripts]
 hermes-trajectory-server = "trajectory_server:main"
@@ -37,7 +37,7 @@ py-modules = [
     "hermes_state", "hermes_state_common", "hermes_state_portability", "hermes_state_schema",
     "hermes_state_search", "model_tools", "rollout_network_feedback",
     "toolset_distributions", "toolsets", "trajectory_compression", "trajectory_inputs",
-    "trajectory_responses", "trajectory_server", "trajectory_submission", "utils",
+    "trajectory_responses", "trajectory_server", "trajectory_submission", "trajectory_tool_calls", "utils",
 ]
 
 [tool.setuptools.packages.find]

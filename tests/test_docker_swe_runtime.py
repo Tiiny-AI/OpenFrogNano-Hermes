@@ -1,0 +1,152 @@
+"""Offline contracts for the tool surface and per-episode Docker lifecycle."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from threading import Barrier
+from types import SimpleNamespace
+
+import pytest
+
+import model_tools
+import trajectory_server
+from tests.test_trajectory_transport import FixtureShell
+from tools import file_tools, process_registry, terminal_tool
+
+
+def test_fixed_catalog_and_dispatch():
+    def names(**kwargs):
+        return [tool["function"]["name"] for tool in model_tools.get_tool_definitions(**kwargs)]
+
+    assert names() == ["patch", "process", "read_file", "search_files", "terminal", "write_file"]
+    assert names(enabled_toolsets=["terminal"]) == ["process", "terminal"]
+    assert names(disabled_toolsets=["terminal"]) == ["patch", "read_file", "search_files", "write_file"]
+    assert names(enabled_toolsets=[]) == []
+    for tool in ("todo", "submit_artifacts", "tool_search"):
+        assert "error" in json.loads(model_tools.handle_function_call(tool, {}))
+    assert "error" in json.loads(model_tools.handle_function_call("terminal", {}, enabled_tools=[]))
+    missing = json.loads(model_tools.handle_function_call("terminal", {}))
+    assert missing["missing_required_arguments"] == ["command"]
+    assert model_tools.coerce_tool_args("read_file", {"offset": "3"}) == {"offset": 3}
+
+
+def test_docker_only(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("TERMINAL_ENV", raising=False)
+    assert terminal_tool._get_env_config()["env_type"] == "docker"
+    for other in ("local", "ssh", "modal", "singularity"):
+        with pytest.raises(ValueError, match="Docker SWE"):
+            trajectory_server._build_config({"terminal_env": other})
+        with pytest.raises(ValueError, match="Docker SWE"):
+            terminal_tool.register_task_env_overrides("rejected", {"env_type": other})
+        with pytest.raises(ValueError, match="Docker SWE"):
+            terminal_tool._create_environment(other, "", "/", 2)
+    with pytest.raises(ValueError, match="Docker SWE"):
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        terminal_tool._get_env_config()
+
+
+def test_first_file_call_shares_workspace_with_terminal(monkeypatch, tmp_path):
+    created = []
+    ready = Barrier(2)
+    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    monkeypatch.setattr(terminal_tool, "_start_cleanup_thread", lambda: None)
+
+    def docker(**options):
+        created.append(options)
+        return FixtureShell(cwd=options["cwd"], timeout=options["timeout"])
+
+    monkeypatch.setattr(terminal_tool, "_DockerEnvironment", docker)
+    task = "first-file"
+    terminal_tool.register_task_env_overrides(task, {
+        "docker_image": "prepared:fixture", "cwd": str(tmp_path), "network": False,
+        "docker_env": {"PIP_INDEX_URL": "fixture"}, "container_pids_limit": 55,
+    })
+    for filename in ("sample.txt", "other.txt"):
+        (tmp_path / filename).write_text("alpha\n")
+    try:
+        def read(filename):
+            ready.wait()
+            return json.loads(model_tools.handle_function_call("read_file", {"path": filename}, task))
+
+        with ThreadPoolExecutor(2) as pool:
+            reads = list(pool.map(read, ("sample.txt", "other.txt")))
+        assert all("alpha" in item.get("content", "") for item in reads), reads
+        assert len(created) == 1
+        assert created[0]["image"] == "prepared:fixture"
+        assert created[0]["network"] is False and created[0]["pids_limit"] == 55
+        assert created[0]["env"] == {"PIP_INDEX_URL": "fixture"}
+        def call(name, **args):
+            return json.loads(model_tools.handle_function_call(name, args, task))
+
+        assert call("terminal", command="cat sample.txt")["output"].strip() == "alpha"
+        assert "error" not in call("write_file", path="new.txt", content="first\n")
+        assert "error" not in call("patch", mode="replace", path="new.txt", old_string="first", new_string="second")
+        assert "second" in call("read_file", path="new.txt")["content"]
+        assert call("read_file", path="new.txt")["status"] == "unchanged"
+        assert call("terminal", command="echo third > new.txt")["exit_code"] == 0
+        assert "third" in call("read_file", path="new.txt")["content"]
+        assert "new.txt" in str(call("search_files", pattern="third", path=str(tmp_path)))
+        assert call("process", action="list") == {"processes": []}
+        background = call("terminal", command="sleep 0.1 && echo done", background=True)
+        process_id = background["session_id"]
+        result = call("process", action="wait", session_id=process_id, timeout=10)
+        assert result["status"] == "exited" and result["exit_code"] == 0, result
+        assert "done" in call("process", action="log", session_id=process_id)["output"]
+        assert len(created) == 1
+    finally:
+        terminal_tool.cleanup_vm(task, force_remove=True, wait=True)
+        terminal_tool.clear_task_env_overrides(task)
+    with pytest.raises(RuntimeError, match="closed"):
+        file_tools._get_file_ops(task)
+    assert len(created) == 1
+
+
+def test_process_access_is_scoped_to_the_task(monkeypatch):
+    registry = process_registry.process_registry
+    monkeypatch.setattr(registry, "get", lambda _: SimpleNamespace(task_id="owner"))
+    monkeypatch.setattr(registry, "poll", lambda _: {"status": "running"})
+    for task, expected in (("owner", "status"), ("other", "error")):
+        result = model_tools.handle_function_call("process", {"action": "poll", "session_id": "p"}, task)
+        assert expected in json.loads(result)
+
+
+def test_cleanup_fences_a_file_call_during_creation(monkeypatch):
+    """A timed-out file-first call must release a sandbox that finishes booting late."""
+    from threading import Event
+
+    task = "late-file"
+    creating, release, cleaned = Event(), Event(), Event()
+    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    monkeypatch.setattr(terminal_tool, "_start_cleanup_thread", lambda: None)
+
+    def create(**kwargs):
+        creating.set()
+        assert release.wait(timeout=5)
+        return SimpleNamespace(cleanup=lambda *, force_remove: cleaned.set() if force_remove else None,
+                               wait_for_cleanup=lambda timeout: cleaned.is_set())
+
+    monkeypatch.setattr(terminal_tool, "_create_environment", create)
+    terminal_tool.register_task_env_overrides(task, {"docker_image": "fixture"})
+    with ThreadPoolExecutor(2) as pool:
+        opening = pool.submit(file_tools._get_file_ops, task)
+        assert creating.wait(timeout=5)
+        # The close fence is set before cleanup waits for the creator's lock.
+        class CloseFence(set):
+            def add(self, key):
+                super().add(key)
+                if key == task:
+                    fenced.set()
+
+        fenced = Event()
+        monkeypatch.setattr(terminal_tool, "_closed_environments", CloseFence(terminal_tool._closed_environments))
+        closing = pool.submit(terminal_tool.cleanup_vm, task, force_remove=True, wait=True)
+        try:
+            assert fenced.wait(timeout=5)
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            opening.result(timeout=5)
+        closing.result(timeout=5)
+    assert cleaned.is_set()
+    assert terminal_tool.get_active_env(task) is None
+    terminal_tool.clear_task_env_overrides(task)

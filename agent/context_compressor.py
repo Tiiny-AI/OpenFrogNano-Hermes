@@ -36,7 +36,9 @@ from agent.model_metadata import (
 )
 from agent.redact import redact_sensitive_text
 from agent.turn_context import drop_stale_api_content
-from tools.todo_tool import TODO_INJECTION_HEADER
+
+# A historic transcript marker retained when compressing existing conversations.
+TODO_INJECTION_HEADER = "[Your active task list was preserved across context compression]"
 
 logger = logging.getLogger(__name__)
 

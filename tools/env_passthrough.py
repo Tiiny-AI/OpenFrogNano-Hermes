@@ -66,7 +66,7 @@ def _is_hermes_provider_credential(name: str) -> bool:
     let a skill tunnel a Hermes credential into the execute_code child.
     """
     try:
-        from tools.environments.local import (
+        from tools.environments.credentials import (
             _HERMES_PROVIDER_ENV_BLOCKLIST,
             _is_hermes_internal_secret,
         )

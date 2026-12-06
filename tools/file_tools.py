@@ -164,54 +164,6 @@ def _resolve_path(filepath: str, task_id: str = "default") -> Path | PurePosixPa
 # (gateway/run.py); the file/terminal-tool layer must do likewise so CLI
 # sessions get the same protection. See references/worktree-cwd-discipline.md.
 _TERMINAL_CWD_SENTINELS = frozenset({"", ".", "./", "auto", "cwd"})
-_CONTAINER_PATH_BACKENDS_FALLBACK = frozenset({"docker", "singularity", "modal", "daytona", "vercel_sandbox"})
-
-
-def _terminal_env_type_for_task(task_id: str = "default") -> str:
-    """Best-effort terminal backend type for path-resolution decisions."""
-    try:
-        from tools.terminal_tool import (
-            _active_environments,
-            _env_lock,
-            _get_env_config,
-            _resolve_container_task_id,
-        )
-
-        try:
-            container_key = _resolve_container_task_id(task_id)
-        except Exception:
-            container_key = task_id
-        with _env_lock:
-            env = _active_environments.get(container_key) or _active_environments.get(task_id)
-        if env is not None:
-            name = env.__class__.__name__.lower()
-            if "local" in name:
-                return "local"
-            if "ssh" in name:
-                return "ssh"
-            if "docker" in name:
-                return "docker"
-            if "singularity" in name:
-                return "singularity"
-            if "modal" in name:
-                return "modal"
-            if "daytona" in name:
-                return "daytona"
-        cfg = _get_env_config()
-        return str(cfg.get("env_type") or os.getenv("TERMINAL_ENV") or "local").lower()
-    except Exception:
-        return str(os.getenv("TERMINAL_ENV") or "local").lower()
-
-
-def _uses_container_paths(task_id: str = "default") -> bool:
-    try:
-        from tools.terminal_tool import _CONTAINER_BACKENDS
-        container_backends = _CONTAINER_BACKENDS
-    except Exception:
-        container_backends = _CONTAINER_PATH_BACKENDS_FALLBACK
-    return _terminal_env_type_for_task(task_id) in container_backends
-
-
 def _normalize_without_host_deref(path: str | Path | PurePosixPath) -> PurePosixPath:
     """Normalize path syntax without following host symlinks.
 
@@ -303,99 +255,13 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     return _configured_terminal_cwd()
 
 
-def _resolve_base_dir(
-    task_id: str = "default",
-    *,
-    container_paths: bool | None = None,
-) -> Path | PurePosixPath:
-    """Return the ABSOLUTE base directory for resolving relative paths.
-
-    Resolution order:
-      1. The task's live terminal cwd (the directory the agent is actually
-         working in — e.g. a git worktree). Authoritative when known.
-      2. A registered task/session cwd override (TUI/Desktop/ACP sessions
-         register a raw-keyed workspace cwd before any terminal command runs).
-      3. A sentinel-free, absolute ``$TERMINAL_CWD`` (the worktree path set by
-         ``cli.py``/``main.py`` for ``-w`` sessions). Used even before any
-         terminal command has populated the live cwd registry.
-      4. The process cwd.
-
-    The returned base is ALWAYS absolute. This is the core invariant that
-    prevents the worktree-cwd divergence bug: a relative or sentinel
-    ``TERMINAL_CWD`` (commonly the literal ``"."`` from a stale config) is
-    meaningless as a resolution anchor — left to ``Path.resolve()`` it silently
-    resolves against whatever the agent PROCESS cwd happens to be (e.g. the main
-    repo while the terminal is in a worktree), routing edits to the wrong
-    checkout. We therefore reject sentinel/relative ``TERMINAL_CWD`` values
-    outright (rather than anchoring them to the process cwd) and fall through to
-    the process cwd only as a last resort, deterministically.
-    """
-    root = _authoritative_workspace_root(task_id)
-    if container_paths is None:
-        container_paths = _uses_container_paths(task_id)
-    if root:
-        base_text = _expand_tilde(root)
-    else:
-        base_text = os.getcwd()
-    if container_paths:
-        if not posixpath.isabs(base_text):
-            base_text = posixpath.join(os.getcwd(), base_text)
-        return _normalize_without_host_deref(base_text)
-    # Git Bash ``pwd -P`` reports ``/c/Users/...``; translate before Path so
-    # relative file-tool paths don't anchor under a nonexistent ``\\c\\Users``.
-    from tools.environments.local import _msys_to_windows_path
-
-    base_text = _msys_to_windows_path(base_text)
-    if sys.platform == "win32":
-        import ntpath
-
-        if not ntpath.isabs(base_text):
-            base_text = ntpath.join(os.getcwd(), base_text)
-        return Path(ntpath.normpath(base_text))
-    base = Path(base_text)
-    if not base.is_absolute():
-        # Last-resort anchoring: a live cwd should already be absolute, but if a
-        # terminal backend ever reports a relative cwd, anchor it to the process
-        # cwd once, here, so the result no longer depends on cwd at resolve().
-        base = Path(os.getcwd()) / base
-    return base.resolve()
-
-
-def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path | PurePosixPath:
-    """Resolve *filepath* against the task's absolute base directory.
-
-    See :func:`_resolve_base_dir` for how the base is chosen. Absolute input
-    paths are returned resolved-but-unanchored.
-
-    On native Windows, Git Bash / MSYS drive paths (``/c/Users/...``) are
-    translated to ``C:\\Users\\...`` before resolution so file tools don't
-    treat them as relative ``\\c\\Users\\...`` under the process cwd.
-    """
-    container_paths = _uses_container_paths(task_id)
-    if container_paths:
-        expanded = _expand_tilde(filepath)
-        if posixpath.isabs(expanded):
-            return _normalize_without_host_deref(expanded)
-        resolved = _resolve_base_dir(task_id, container_paths=True) / expanded
-        return _normalize_without_host_deref(resolved)
-
-    # Host paths only — never rewrite Linux paths inside a container/WSL env.
-    from tools.environments.local import _msys_to_windows_path
-
-    expanded = _expand_tilde(_msys_to_windows_path(filepath))
-    if sys.platform == "win32":
-        import ntpath
-
-        if ntpath.isabs(expanded):
-            return Path(ntpath.normpath(expanded))
-        joined = ntpath.join(str(_resolve_base_dir(task_id, container_paths=False)), expanded)
-        return Path(ntpath.normpath(joined))
-
-    p = Path(expanded)
-    if p.is_absolute():
-        return p.resolve()
-    resolved = _resolve_base_dir(task_id, container_paths=False) / p
-    return resolved.resolve()
+def _resolve_path_for_task(filepath: str, task_id: str = "default") -> PurePosixPath:
+    """Resolve a sandbox path lexically, without following host filesystem links."""
+    expanded = _expand_tilde(filepath)
+    if not posixpath.isabs(expanded):
+        root = _authoritative_workspace_root(task_id) or "/root"
+        expanded = posixpath.join(root, expanded)
+    return _normalize_without_host_deref(expanded)
 
 
 def _path_resolution_warning(filepath: str, resolved: Path, task_id: str = "default") -> str | None:
@@ -419,10 +285,7 @@ def _path_resolution_warning(filepath: str, resolved: Path, task_id: str = "defa
         workspace_root = _authoritative_workspace_root(task_id)
         if not workspace_root:
             return None  # No authoritative workspace root to compare against.
-        if _uses_container_paths(task_id):
-            root = _normalize_without_host_deref(Path(_expand_tilde(workspace_root)))
-        else:
-            root = Path(_expand_tilde(workspace_root)).resolve()
+        root = _normalize_without_host_deref(_expand_tilde(workspace_root))
         # Is `resolved` inside `root`?
         try:
             resolved.relative_to(root)
@@ -926,191 +789,16 @@ def _is_internal_file_tool_content(content: str) -> bool:
 
 
 def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
-    """Get or create ShellFileOperations for a terminal environment.
+    from tools.terminal_tool import _get_env_config, _task_environment
 
-    Respects the TERMINAL_ENV setting -- if the task_id doesn't have an
-    environment yet, creates one using the configured backend (local, docker,
-    modal, etc.) rather than always defaulting to local.
-
-    Thread-safe: uses the same per-task creation locks as terminal_tool to
-    prevent duplicate sandbox creation from concurrent tool calls.
-
-    Note: subagent task_ids are collapsed to "default" via
-    ``_resolve_container_task_id`` so delegate_task children share the
-    parent's container and its cached file_ops. RL/benchmark task_ids with
-    a registered env override keep their isolation.
-    """
-    from tools.terminal_tool import (
-        _active_environments, _env_lock, _create_environment,
-        _get_env_config, _last_activity, _start_cleanup_thread,
-        _creation_locks,
-        _creation_locks_lock,
-        _resolve_container_task_id,
-        _is_unusable_container_cwd,
-        _CONTAINER_BACKENDS,
-    )
-    import time
-
-    raw_task_id = task_id or "default"
-    task_id = _resolve_container_task_id(raw_task_id)
-
-    # Fast path: check cache -- but also verify the underlying environment
-    # is still alive (it may have been killed by the cleanup thread).
+    key = task_id or "default"
+    config = _get_env_config()
+    env = _task_environment(key, config, config["timeout"])
     with _file_ops_lock:
-        cached = _file_ops_cache.get(task_id)
-    if cached is not None:
-        with _env_lock:
-            if task_id in _active_environments:
-                _last_activity[task_id] = time.time()
-                return cached
-            else:
-                # Environment was cleaned up -- preserve the old cwd in the
-                # session record before invalidating the stale cache entry
-                # (fixes #26211: silent file-creation failures in long-running
-                # conversations). Usually a no-op: every completed command
-                # already recorded its cwd.
-                old_cwd = getattr(cached, "cwd", None)
-                if old_cwd:
-                    try:
-                        from tools.terminal_tool import record_session_cwd
-                        record_session_cwd(raw_task_id, old_cwd)
-                    except Exception:
-                        pass
-                with _file_ops_lock:
-                    _file_ops_cache.pop(task_id, None)
-
-    # Need to ensure the environment exists before building file_ops.
-    # Acquire per-task lock so only one thread creates the sandbox.
-    with _creation_locks_lock:
-        if task_id not in _creation_locks:
-            _creation_locks[task_id] = threading.Lock()
-        task_lock = _creation_locks[task_id]
-
-    with task_lock:
-        # Double-check: another thread may have created it while we waited
-        with _env_lock:
-            if task_id in _active_environments:
-                _last_activity[task_id] = time.time()
-                terminal_env = _active_environments[task_id]
-            else:
-                terminal_env = None
-
-        if terminal_env is None:
-            from tools.terminal_tool import resolve_task_overrides
-
-            config = _get_env_config()
-            env_type = config["env_type"]
-            overrides = resolve_task_overrides(raw_task_id)
-
-            if env_type == "docker":
-                image = overrides.get("docker_image") or config["docker_image"]
-            elif env_type == "singularity":
-                image = overrides.get("singularity_image") or config["singularity_image"]
-            elif env_type == "modal":
-                image = overrides.get("modal_image") or config["modal_image"]
-            elif env_type == "daytona":
-                image = overrides.get("daytona_image") or config["daytona_image"]
-            else:
-                image = ""
-
-            try:
-                from tools.terminal_tool import get_session_cwd
-                recorded_cwd = get_session_cwd(raw_task_id)
-            except Exception:
-                recorded_cwd = None
-            cwd = overrides.get("cwd") or recorded_cwd or config["cwd"]
-            # Re-apply the container cwd guard that _get_env_config() already
-            # ran on config["cwd"] (see #50636).  A per-task cwd override
-            # registered by the gateway/TUI/ACP for workspace tracking is a
-            # raw host path (e.g. a Desktop session's /Users/<me>/workspace or
-            # C:\\Users\\<me>). On a container backend that reaches
-            # ``docker run -w <host-path>`` and the container starts in a
-            # directory that doesn't exist inside the sandbox, so search_files
-            # and friends silently return empty results (#54447).  Sanitize it
-            # back to the already-validated config["cwd"] so the override can't
-            # bypass the guard.  Valid in-container override paths (RL/benchmark
-            # sandboxes that set cwd to /workspace, /root, etc.) are absolute
-            # non-host paths and pass through untouched.
-            if env_type in _CONTAINER_BACKENDS and _is_unusable_container_cwd(cwd):
-                if cwd != config["cwd"]:
-                    logger.info(
-                        "Ignoring host/relative cwd override %r for %s backend "
-                        "(won't exist in sandbox). Using %r instead.",
-                        cwd, env_type, config["cwd"],
-                    )
-                cwd = config["cwd"]
-            logger.info("Creating new %s environment for task %s...", env_type, task_id[:8])
-
-            container_config = None
-            if env_type in {"docker", "singularity", "modal", "daytona", "vercel_sandbox"}:
-                container_config = {
-                    "container_cpu": config.get("container_cpu", 1),
-                    "container_memory": config.get("container_memory", 5120),
-                    "container_disk": config.get("container_disk", 51200),
-                    "container_persistent": config.get("container_persistent", True),
-                    "vercel_runtime": config.get("vercel_runtime", ""),
-                    "docker_volumes": config.get("docker_volumes", []),
-                    "docker_mount_cwd_to_workspace": config.get("docker_mount_cwd_to_workspace", False),
-                    "docker_forward_env": config.get("docker_forward_env", []),
-                    "docker_run_as_host_user": config.get("docker_run_as_host_user", False),
-                    "docker_network": config.get("docker_network", True),
-                }
-
-            if env_type == "docker":
-                # File tools may be the first tool to create an environment.
-                # Match terminal's isolation settings; cleanup policy is read
-                # only from trusted settings by the common factory.
-                for key in ("docker_persist_across_processes", "mount_hermes_resources",
-                            "preserve_image_home", "container_pids_limit", "docker_env",
-                            "container_cpu", "container_memory", "container_disk",
-                            "container_persistent", "network", "docker_extra_args",
-                            "docker_volumes", "docker_mount_cwd_to_workspace",
-                            "docker_forward_env", "docker_run_as_host_user", "docker_init_command"):
-                    if key in overrides:
-                        container_config[key] = overrides[key]
-                    elif key in config:
-                        container_config[key] = config[key]
-
-            ssh_config = None
-            if env_type == "ssh":
-                ssh_config = {
-                    "host": config.get("ssh_host", ""),
-                    "user": config.get("ssh_user", ""),
-                    "port": config.get("ssh_port", 22),
-                    "key": config.get("ssh_key", ""),
-                    "persistent": config.get("ssh_persistent", False),
-                }
-
-            local_config = None
-            if env_type == "local":
-                local_config = {
-                    "persistent": config.get("local_persistent", False),
-                }
-
-            terminal_env = _create_environment(
-                env_type=env_type,
-                image=image,
-                cwd=cwd,
-                timeout=config["timeout"],
-                ssh_config=ssh_config,
-                container_config=container_config,
-                local_config=local_config,
-                task_id=task_id,
-                host_cwd=config.get("host_cwd"),
-            )
-
-            with _env_lock:
-                _active_environments[task_id] = terminal_env
-                _last_activity[task_id] = time.time()
-
-            _start_cleanup_thread()
-            logger.info("%s environment ready for task %s", env_type, task_id[:8])
-
-    # Build file_ops from the (guaranteed live) environment and cache it
-    file_ops = ShellFileOperations(terminal_env)
-    with _file_ops_lock:
-        _file_ops_cache[task_id] = file_ops
-    return file_ops
+        cached = _file_ops_cache.get(key)
+        if cached is None or cached.env is not env:
+            cached = _file_ops_cache[key] = ShellFileOperations(env)
+        return cached
 
 
 def clear_file_ops_cache(task_id: str = None):
@@ -1130,81 +818,18 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
         # ── Device path guard ─────────────────────────────────────────
         # Block paths that would hang the process (infinite output,
         # blocking on input).  Pure path check — no I/O.
-        device_base = None if Path(path).expanduser().is_absolute() else _resolve_base_dir(task_id)
-        if _is_blocked_device(path, base_dir=device_base):
+        _resolved = _resolve_path_for_task(path, task_id)
+        if _is_blocked_device(str(_resolved)):
             return tool_error(
                 f"Cannot read '{path}': this is a device file that would "
                 "block or produce infinite output."
             )
 
-        _resolved = _resolve_path_for_task(path, task_id)
-
-        # ── Structured-document extraction ────────────────────────────
-        # Try before the binary-extension guard so .docx/.xlsx can render as text.
-        # Malformed documents fall through to the normal path/binary guard.
-        from tools.read_extract import ExtractionError, extract_document_text, is_extractable_document
-
-        if is_extractable_document(str(_resolved)):
-            try:
-                extracted_text = extract_document_text(str(_resolved))
-            except ExtractionError:
-                logger.debug("document extraction failed for %s", path, exc_info=True)
-            else:
-                file_ops = _get_file_ops(task_id)
-                lines = extracted_text.splitlines()
-                total_lines = len(lines)
-                end_line = offset + limit - 1
-                page_text = "\n".join(lines[offset - 1:end_line])
-                result_dict = {
-                    "content": file_ops._add_line_numbers(page_text, offset) if page_text else "",
-                    "total_lines": total_lines,
-                    "file_size": os.path.getsize(_resolved),
-                    "truncated": total_lines > end_line,
-                    "extracted_document": True,
-                }
-                if result_dict["truncated"]:
-                    result_dict["hint"] = (
-                        f"Use offset={end_line + 1} to continue reading "
-                        f"(showing {offset}-{min(end_line, total_lines)} of {total_lines} lines)"
-                    )
-                content_len = len(result_dict["content"])
-                max_chars = _get_max_read_chars()
-                if content_len > max_chars:
-                    # Graceful char-budget truncation (nearai/ironclaw#5029):
-                    # trim to the last complete line that fits and offer a
-                    # next_offset rather than rejecting the whole extraction.
-                    trimmed, lines_kept, _ = _truncate_to_char_budget(
-                        result_dict["content"], max_chars
-                    )
-                    next_offset = offset + lines_kept
-                    shown_end = offset + lines_kept - 1
-                    result_dict["content"] = trimmed
-                    result_dict["truncated"] = True
-                    result_dict["truncated_by"] = "bytes"
-                    result_dict["next_offset"] = next_offset
-                    result_dict["hint"] = (
-                        f"Output truncated at the {max_chars:,}-char read budget "
-                        f"after {lines_kept} line(s) (showing lines {offset}-"
-                        f"{shown_end} of {total_lines}). Use offset={next_offset} "
-                        "to continue."
-                    )
-                    if len(trimmed.split("\n", 1)[0]) >= max_chars:
-                        result_dict["hint"] += (
-                            " Note: the first line alone exceeded the budget and "
-                            "was clamped mid-line; its remainder is not "
-                            "retrievable via offset."
-                        )
-                if result_dict["content"]:
-                    result_dict["content"] = redact_sensitive_text(result_dict["content"], file_read=True)
-                return json.dumps(result_dict, ensure_ascii=False)
-
-        # ── Binary file guard ─────────────────────────────────────────
-        # Block binary files by extension (no I/O).
         if has_binary_extension(str(_resolved)):
             _ext = _resolved.suffix.lower()
             return tool_error(
                 f"Cannot read binary file '{path}' ({_ext}). "
-                "Use vision_analyze for images, or terminal to inspect binary files."
+                "Use terminal to inspect binary files inside the workspace."
             )
 
         # ── Hermes internal path guard ────────────────────────────────
@@ -1239,45 +864,35 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
                 task_data["read_timestamps"] = {}
             cached_mtime = task_data.get("dedup", {}).get(dedup_key)
 
-        if cached_mtime is not None:
-            try:
-                current_mtime = os.path.getmtime(resolved_str)
-                if current_mtime == cached_mtime:
-                    # Count repeated stub returns so weak tool-followers that
-                    # ignore the "refer to earlier result" hint don't burn
-                    # their iteration budget in an infinite read loop.  After
-                    # 2 stubs for the same key we escalate to a hard block
-                    # mirroring the count>=4 path on real reads.
-                    with _read_tracker_lock:
-                        hits = task_data["dedup_hits"].get(dedup_key, 0) + 1
-                        task_data["dedup_hits"][dedup_key] = hits
-                        _cap_read_tracker_data(task_data)
-
-                    if hits >= 2:
-                        return tool_error(
-                            f"BLOCKED: You have called read_file on this "
-                            f"exact region {hits + 1} times and the file "
-                            "has NOT changed. STOP calling read_file for "
-                            "this path — the content from your earlier "
-                            "read_file result in this conversation is "
-                            "still current. Proceed with your task using "
-                            "the information you already have.",
-                            path=path,
-                            already_read=hits + 1,
-                        )
-
-                    return json.dumps({
-                        "status": "unchanged",
-                        "message": _READ_DEDUP_STATUS_MESSAGE,
-                        "path": path,
-                        "dedup": True,
-                        "content_returned": False,
-                    }, ensure_ascii=False)
-            except OSError:
-                pass  # stat failed — fall through to full read
-
-        # ── Perform the read ──────────────────────────────────────────
         file_ops = _get_file_ops(task_id)
+        current_mtime = file_ops.file_stamp(resolved_str)
+        if current_mtime is not None and current_mtime == cached_mtime:
+            with _read_tracker_lock:
+                hits = task_data["dedup_hits"].get(dedup_key, 0) + 1
+                task_data["dedup_hits"][dedup_key] = hits
+                _cap_read_tracker_data(task_data)
+
+            if hits >= 2:
+                return tool_error(
+                    f"BLOCKED: You have called read_file on this "
+                    f"exact region {hits + 1} times and the file "
+                    "has NOT changed. STOP calling read_file for "
+                    "this path — the content from your earlier "
+                    "read_file result in this conversation is "
+                    "still current. Proceed with your task using "
+                    "the information you already have.",
+                    path=path,
+                    already_read=hits + 1,
+                )
+
+            return json.dumps({
+                "status": "unchanged",
+                "message": _READ_DEDUP_STATUS_MESSAGE,
+                "path": path,
+                "dedup": True,
+                "content_returned": False,
+            }, ensure_ascii=False)
+
         result = file_ops.read_file(path, offset, limit)
         result_dict = result.to_dict()
 
@@ -1360,16 +975,9 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
                 task_data["consecutive"] = 1
             count = task_data["consecutive"]
 
-            # Store mtime at read time for two purposes:
-            # 1. Dedup: skip identical re-reads of unchanged files.
-            # 2. Staleness: warn on write/patch if the file changed since
-            #    the agent last read it (external edit, concurrent agent, etc.).
-            try:
-                _mtime_now = os.path.getmtime(resolved_str)
-                task_data["dedup"][dedup_key] = _mtime_now
-                task_data.setdefault("read_timestamps", {})[resolved_str] = _mtime_now
-            except OSError:
-                pass  # Can't stat — skip tracking for this entry
+            if current_mtime is not None:
+                task_data["dedup"][dedup_key] = current_mtime
+                task_data["read_timestamps"][resolved_str] = current_mtime
 
             # Bound the per-task containers so a long CLI session doesn't
             # accumulate megabytes of dict/set state.  See _cap_read_tracker_data.
@@ -1502,7 +1110,7 @@ def _update_read_timestamp(filepath: str, task_id: str) -> None:
     _invalidate_dedup_for_path(filepath, task_id)
     try:
         resolved = str(_resolve_path_for_task(filepath, task_id))
-        current_mtime = os.path.getmtime(resolved)
+        current_mtime = _get_file_ops(task_id).file_stamp(resolved)
     except (OSError, ValueError):
         return
     with _read_tracker_lock:
@@ -1531,10 +1139,10 @@ def _check_file_staleness(filepath: str, task_id: str) -> str | None:
     if read_mtime is None:
         return None  # File was never read — nothing to compare against
     try:
-        current_mtime = os.path.getmtime(resolved)
+        current_mtime = _get_file_ops(task_id).file_stamp(resolved)
     except OSError:
         return None  # Can't stat — file may have been deleted, let write handle it
-    if current_mtime != read_mtime:
+    if current_mtime is not None and current_mtime != read_mtime:
         return (
             f"Warning: {filepath} was modified since you last read it "
             "(external edit or concurrent agent). The content you read may be "
@@ -1945,11 +1553,6 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
 from tools.registry import registry, tool_error
 
 
-def _check_file_reqs():
-    """Lazy wrapper to avoid circular import with tools/__init__.py."""
-    from tools import check_file_requirements
-    return check_file_requirements()
-
 READ_FILE_SCHEMA = {
     "name": "read_file",
     "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Jupyter notebooks (.ipynb), Word documents (.docx), and Excel workbooks (.xlsx) are auto-extracted to readable text. NOTE: Cannot read images or other binary files — use vision_analyze for images.",
@@ -2107,7 +1710,7 @@ def _handle_search_files(args, **kw):
         output_mode=args.get("output_mode", "content"), context=args.get("context", 0), task_id=tid)
 
 
-registry.register(name="read_file", toolset="file", schema=READ_FILE_SCHEMA, handler=_handle_read_file, check_fn=_check_file_reqs, emoji="📖", max_result_size_chars=100_000)
-registry.register(name="write_file", toolset="file", schema=WRITE_FILE_SCHEMA, handler=_handle_write_file, check_fn=_check_file_reqs, emoji="✍️", max_result_size_chars=100_000)
-registry.register(name="patch", toolset="file", schema=PATCH_SCHEMA, handler=_handle_patch, check_fn=_check_file_reqs, emoji="🔧", max_result_size_chars=100_000)
-registry.register(name="search_files", toolset="file", schema=SEARCH_FILES_SCHEMA, handler=_handle_search_files, check_fn=_check_file_reqs, emoji="🔎", max_result_size_chars=100_000)
+registry.register(name="read_file", toolset="file", schema=READ_FILE_SCHEMA, handler=_handle_read_file, max_result_size_chars=100_000)
+registry.register(name="write_file", toolset="file", schema=WRITE_FILE_SCHEMA, handler=_handle_write_file, max_result_size_chars=100_000)
+registry.register(name="patch", toolset="file", schema=PATCH_SCHEMA, handler=_handle_patch, max_result_size_chars=100_000)
+registry.register(name="search_files", toolset="file", schema=SEARCH_FILES_SCHEMA, handler=_handle_search_files, max_result_size_chars=100_000)

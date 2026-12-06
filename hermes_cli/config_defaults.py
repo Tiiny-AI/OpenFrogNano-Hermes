@@ -236,7 +236,7 @@ DEFAULT_CONFIG = {
     },
 
     "terminal": {
-        "backend": "local",
+        "backend": "docker",
         "modal_mode": "auto",
         "cwd": ".",  # Use current directory
         "timeout": 180,

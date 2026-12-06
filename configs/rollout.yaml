@@ -1,6 +1,7 @@
 terminal:
   backend: docker
   container_persistent: false
+  docker_orphan_reaper: false
   docker_persist_across_processes: false
   docker_mount_cwd_to_workspace: false
   docker_env:

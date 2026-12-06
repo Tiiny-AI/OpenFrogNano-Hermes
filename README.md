@@ -2,7 +2,7 @@
 
 OpenFrogNano-Hermes runs coding-agent episodes for [OpenFrogNano-RL](https://github.com/Tiiny-AI/OpenFrogNano-RL) and [OpenFrogNano-TaskPilot](https://github.com/Tiiny-AI/OpenFrogNano-TaskPilot). A caller supplies a task and an OpenAI-compatible model endpoint. Hermes runs the model/tool loop against the task's Docker workspace and returns the conversation, termination reason, tool statistics and requested patch export. TaskPilot or the benchmark scorer grades the result.
 
-The training and solver paths use the XML tool runner. The task authoring path also supports native OpenAI tool calls, the Responses API, optional context compression and TaskPilot's artifact submission protocol. The SWE tool distribution (`terminal_only`) includes terminal, process, read, write, patch and search.
+The training and solver paths use the XML tool runner. The task authoring path also supports native OpenAI tool calls, the Responses API, optional context compression and TaskPilot's artifact submission protocol. The `terminal_only` recipe exposes six workspace tools: `terminal`, `process`, `read_file`, `search_files`, `write_file` and `patch`. Terminal and file calls share one Docker workspace per episode. The teacher also receives `submit_artifacts` when its submission protocol is enabled. The service rejects other terminal backends. Background commands support list, poll, log, wait and kill inside their originating episode.
 
 ## Install and start
 
@@ -32,7 +32,7 @@ With the sample config, the second response reports `tool_timeout_override: true
 
 ## Connect the callers
 
-- **RL training.** Set `HERMES_TRAIN_SERVER_URL` to the service base URL reachable from the rollout workers, and set `HERMES_TRAJECTORY_SERVER_TOKEN` in their environment. The RL adapter sends `POST /v1/trajectory_rollouts`. For a prepared catalog, install the companion TaskPilot package in the service environment so Hermes can import `swe_sandbox`. A named rollout network policy requires an existing host-managed proxy, Docker network and policy receipt. Hermes checks these at task registration and preserves the configured pip indexes when it applies the policy.
+- **RL training.** Set `HERMES_TRAIN_SERVER_URL` to the service base URL reachable from the rollout workers, and set `HERMES_TRAJECTORY_SERVER_TOKEN` in their environment. The RL adapter sends `POST /v1/trajectory_rollouts`. For a prepared catalog, install the SDK package at `packages/swe-sandbox` in the service environment so Hermes can import `swe_sandbox`. A named rollout network policy requires an existing host-managed proxy, Docker network and policy receipt. Hermes checks these at task registration and preserves the configured pip indexes when it applies the policy.
 - **RL asynchronous evaluation.** The RL repository supplies the cancellation and capability wrapper. In an environment with both packages installed, start the eval process with `python -m molt.cli.eval_service --kind hermes --module trajectory_server -- serve --host 127.0.0.1 --port 8766` and point `HERMES_EVAL_SERVER_URL` at that process.
 - **TaskPilot.** Install the companion checkout with `python -m pip install ../OpenFrogNano-TaskPilot`. For a dedicated solver, set `HERMES_REPO` to this checkout and start TaskPilot's wrapper with an isolated config. Its generator adapter installs the issue-first validator and advertises protocol v2. TaskPilot's traced generator launcher additionally requires its Weave harness.
 
