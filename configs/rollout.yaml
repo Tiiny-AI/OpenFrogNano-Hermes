@@ -1,0 +1,8 @@
+terminal:
+  backend: docker
+  container_persistent: false
+  docker_persist_across_processes: false
+  docker_mount_cwd_to_workspace: false
+  docker_env:
+    PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+    PIP_EXTRA_INDEX_URL: ""
