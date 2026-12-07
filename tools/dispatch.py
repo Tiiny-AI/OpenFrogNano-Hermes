@@ -7,7 +7,6 @@ import re
 import threading
 from typing import Any, Dict, Optional
 
-from acp_adapter.edit_approval import maybe_require_edit_approval
 from tools import files as file_tools, process, terminal  # register the six handlers
 from sandbox.limits import episode_timeouts
 from tools.approval import reset_current_observability_context, set_current_observability_context
@@ -433,9 +432,6 @@ def handle_function_call(function_name, function_args, task_id=None, tool_call_i
         args = coerce_tool_args(function_name, function_args)
         if not isinstance(args, dict):
             return tool_error("Tool arguments must be an object")
-        denial = maybe_require_edit_approval(function_name, args)
-        if denial is not None:
-            return denial
         if function_name not in {"read_file", "search_files"}:
             file_tools.notify_other_tool_call(task_id or "default")
 

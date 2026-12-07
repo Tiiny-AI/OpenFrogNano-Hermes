@@ -47,6 +47,10 @@ def test_docker_only(monkeypatch, tmp_path):
 
 
 def test_first_file_call_shares_workspace_with_terminal(monkeypatch, tmp_path):
+    from sandbox.docker import _docker_volume_uses_host_path
+    from tools import approval
+    monkeypatch.setattr(approval, "_get_approval_config", lambda: {"mode": "off", "deny": ["*fixture-denied*"]})
+    mount = f"{tmp_path}:/taskpilot-input:ro"
     created = []
     ready = Barrier(2)
     monkeypatch.setenv("TERMINAL_ENV", "docker")
@@ -54,13 +58,15 @@ def test_first_file_call_shares_workspace_with_terminal(monkeypatch, tmp_path):
 
     def docker(**options):
         created.append(options)
-        return FixtureShell(cwd=options["cwd"], timeout=options["timeout"])
+        env = FixtureShell(cwd=options["cwd"], timeout=options["timeout"])
+        env.has_host_bind_mount = any(_docker_volume_uses_host_path(vol) for vol in options["volumes"])
+        return env
 
     monkeypatch.setattr(terminal_tool, "_DockerEnvironment", docker)
     task = "first-file"
     terminal_tool.register_task_env_overrides(task, {
         "docker_image": "prepared:fixture", "cwd": str(tmp_path), "network": False,
-        "docker_env": {"PIP_INDEX_URL": "fixture"}, "container_pids_limit": 55,
+        "docker_volumes": [mount], "docker_env": {"PIP_INDEX_URL": "fixture"}, "container_pids_limit": 55,
     })
     for filename in ("sample.txt", "other.txt"):
         (tmp_path / filename).write_text("alpha\n")
@@ -73,12 +79,18 @@ def test_first_file_call_shares_workspace_with_terminal(monkeypatch, tmp_path):
             reads = list(pool.map(read, ("sample.txt", "other.txt")))
         assert all("alpha" in item.get("content", "") for item in reads), reads
         assert len(created) == 1
+        assert created[0]["volumes"] == [mount]
         assert created[0]["image"] == "prepared:fixture"
         assert created[0]["network"] is False and created[0]["pids_limit"] == 55
         assert created[0]["env"] == {"PIP_INDEX_URL": "fixture"}
         def call(name, **args):
             return json.loads(model_tools.handle_function_call(name, args, task))
 
+        # Re-registering options does not unmount volumes from a running container.
+        terminal_tool.register_task_env_overrides(task, {"cwd": str(tmp_path), "docker_volumes": []})
+        denied = call("terminal", command="echo fixture-denied > marker")
+        assert denied["status"] == "blocked" and "fixture-denied" in denied["error"]
+        assert not (tmp_path / "marker").exists()
         assert call("terminal", command="cat sample.txt")["output"].strip() == "alpha"
         assert "error" not in call("write_file", path="new.txt", content="first\n")
         assert "error" not in call("patch", mode="replace", path="new.txt", old_string="first", new_string="second")
@@ -208,3 +220,58 @@ def test_parallel_rollouts_keep_their_own_tool_deadlines(monkeypatch):
     assert seen == {"12": (12, 17), "42": (42, 47)}
     assert terminal_tool.environment_config()["timeout"] == 98
     assert _get_tool_call_timeout() == 99
+
+
+@pytest.mark.parametrize("mode", ["smart", "manual"])
+@pytest.mark.parametrize("choice,allowed", [("deny", False), ("once", True)])
+def test_mounted_command_manual_review(monkeypatch, mode, choice, allowed):
+    from tools import approval, tirith_security
+
+    monkeypatch.setattr(approval, "_get_approval_config", lambda: {"mode": mode})
+    monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", False)
+    monkeypatch.setattr(approval, "_is_interactive_cli", lambda: True)
+    monkeypatch.setattr(approval, "_is_gateway_approval_context", lambda: False)
+    monkeypatch.setattr(approval, "_command_matches_permanent_allowlist", lambda _: False)
+    monkeypatch.setattr(approval, "detect_dangerous_command", lambda _: (True, "fixture-pattern", "test rule"))
+    monkeypatch.setattr(tirith_security, "check_command_security", lambda _: {"action": "allow"})
+    decisions = []
+    def decide(command, description, **kwargs):
+        decisions.append(command)
+        return choice
+    outcome = approval.check_all_command_guards("echo check", "docker", approval_callback=decide,
+                                                has_host_access=True)
+    assert outcome["approved"] is allowed
+    assert decisions == ["echo check"]
+
+
+@pytest.mark.parametrize("subdir,profile", [(".", "default"), ("profiles/team-1", "team-1"),
+                                             ("profiles/INVALID", "custom")])
+def test_docker_profile_label_survives_cli_removal(monkeypatch, tmp_path, subdir, profile):
+    from sandbox.docker import _get_active_profile_name
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / subdir))
+    assert _get_active_profile_name() == profile
+
+
+@pytest.mark.parametrize("source,bind", [("/fixture/input", True), ("fixture-volume", False)])
+def test_command_guard_records_mounts_from_docker_run(monkeypatch, source, bind):
+    from sandbox import docker
+
+    volume = f"{source}:/taskpilot-input:ro"
+    monkeypatch.setattr(docker, "_ensure_docker_available", lambda: None)
+    monkeypatch.setattr(docker, "find_docker", lambda: "docker-fixture")
+    monkeypatch.setattr(docker, "_image_uses_init_entrypoint", lambda *args: False)
+    monkeypatch.setattr(docker, "_egress_proxy_args_for_docker", lambda: ([], {}, []))
+
+    class ReachedDockerRun(BaseException):
+        pass
+
+    env = docker.DockerEnvironment.__new__(docker.DockerEnvironment)
+    def capture(args, **kwargs):
+        assert args[:2] == ["docker-fixture", "run"]
+        assert any(a == "-v" and b == volume for a, b in zip(args, args[1:]))
+        assert env.has_host_bind_mount is bind
+        raise ReachedDockerRun()
+    monkeypatch.setattr(docker.subprocess, "run", capture)
+    with pytest.raises(ReachedDockerRun):
+        env.__init__("prepared:fixture", volumes=[volume], mount_hermes_resources=False,
+                     persist_across_processes=False, preserve_image_home=True)

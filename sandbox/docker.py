@@ -126,6 +126,18 @@ def _sanitize_label_value(value: str) -> str:
     return cleaned
 
 
+def _docker_volume_uses_host_path(volume_spec: str) -> bool:
+    """Return True when a docker volume spec bind-mounts a host path."""
+    if not isinstance(volume_spec, str):
+        return False
+
+    vol = volume_spec.strip()
+    return bool(vol) and (
+        vol.startswith(("/", "~", "./", "../")) or
+        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
+    )
+
+
 def _get_active_profile_name() -> str:
     """Return the active Hermes profile name, or ``"default"`` on any error.
 
@@ -133,11 +145,17 @@ def _get_active_profile_name() -> str:
     tagged with the profile that created it. Profile switches inside the
     same process don't retroactively relabel running containers.
     """
-    try:
-        from hermes_cli.profiles import get_active_profile_name
+    from hermes_constants import get_default_hermes_root, get_hermes_home
 
-        return get_active_profile_name() or "default"
-    except Exception:
+    try:
+        home = get_hermes_home().resolve()
+        root = get_default_hermes_root().resolve()
+        if home == root:
+            return "default"
+        if home.parent == (root / "profiles").resolve() and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", home.name):
+            return home.name
+        return "custom"
+    except (OSError, RuntimeError, ValueError):
         return "default"
 
 
@@ -904,6 +922,7 @@ class DockerEnvironment(BaseEnvironment):
         # User-configured volume mounts (from config.yaml docker_volumes)
         volume_args = []
         workspace_explicitly_mounted = False
+        explicit_host_bind = False
         for vol in (volumes or []):
             if not isinstance(vol, str):
                 logger.warning(f"Docker volume entry is not a string: {vol!r}")
@@ -913,6 +932,7 @@ class DockerEnvironment(BaseEnvironment):
                 continue
             if ":" in vol:
                 volume_args.extend(["-v", vol])
+                explicit_host_bind = explicit_host_bind or _docker_volume_uses_host_path(vol)
                 if ":/workspace" in vol:
                     workspace_explicitly_mounted = True
             else:
@@ -925,6 +945,9 @@ class DockerEnvironment(BaseEnvironment):
             and os.path.isdir(host_cwd_abs)
             and not workspace_explicitly_mounted
         )
+        # The command guard must follow the mounts on this live workspace, even
+        # when a later request changes the terminal defaults or task overrides.
+        self.has_host_bind_mount = bool(bind_host_cwd) or explicit_host_bind
         if auto_mount_cwd and host_cwd and not os.path.isdir(host_cwd_abs):
             logger.debug(f"Skipping docker cwd mount: host_cwd is not a valid directory: {host_cwd}")
 

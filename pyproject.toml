@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openfrognano-hermes"
-version = "0.2.0"
+version = "0.2.1"
 description = "Hermes trajectory runtime for OpenFrogNano training and task synthesis"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -19,7 +19,6 @@ dependencies = [
     "pydantic>=2,<3",
     "rich>=13,<15",
     "requests>=2.32,<3",
-    "tenacity>=9,<10",
     "psutil>=6,<8",
     "prompt-toolkit>=3,<4",
     "ruamel.yaml>=0.18,<0.19",
@@ -38,7 +37,7 @@ py-modules = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["acp_adapter", "agent*", "gateway*", "hermes_cli*", "tools*", "runners*", "sandbox*"]
+include = ["agent*", "gateway*", "hermes_cli*", "tools*", "runners*", "sandbox*"]
 namespaces = false
 
 [tool.pytest.ini_options]

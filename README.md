@@ -43,6 +43,8 @@ With the sample config, the second response reports `tool_timeout_override: true
 
 Dedicated services install their adapters before serving requests. The Python integration API is `trajectory_server.service`. TaskPilot installs `service.run_solver` in the XML slot for its solver host. Its generator wraps client setup and patch export and registers its submission validator. The RL eval adapter wraps rollout dispatch, task registration, tool execution and sandbox cleanup. Bindings address the same live functions as existing Weave tracing. HTTP clients continue to use the rollout and capability endpoints.
 
+Terminal command review uses manual decisions wherever approval is required. Existing `approvals.mode: smart` configurations select the manual path. The Docker workspace records explicit host volume and cwd mounts at creation. The terminal uses that record when checking commands, including in a teacher workspace with a read-only input mount. Endpoint credentials for teacher, solver and RL requests keep using the rollout configuration.
+
 ## Connect the callers
 
 - **RL training.** Set `HERMES_TRAIN_SERVER_URL` to the service base URL reachable from the rollout workers, and set `HERMES_TRAJECTORY_SERVER_TOKEN` in their environment. The RL adapter sends `POST /v1/trajectory_rollouts`. For a prepared catalog, install the SDK package at `packages/swe-sandbox` in the service environment so Hermes can import `swe_sandbox`. A named rollout network policy requires an existing host-managed proxy, Docker network and policy receipt. Hermes checks these at task registration and preserves the configured pip indexes when it applies the policy.
