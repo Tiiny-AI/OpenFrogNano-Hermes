@@ -426,6 +426,8 @@ def run_episode(
             service.cleanup_task(environment_task_id)
 
 
+# The following function is adapted from OpenFrogNano-TaskPilot (Apache-2.0).
+# Its service bindings and registration/cleanup handling have been modified. See NOTICE.
 def run_solver_episode(service, prompt_index, task, config):
     """Run the strict solver policy with full history and external grading."""
     task_id = task["task_id"]

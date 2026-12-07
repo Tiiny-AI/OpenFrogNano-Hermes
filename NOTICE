@@ -2,3 +2,12 @@ OpenFrogNano-Hermes incorporates software from Hermes Agent by Nous Research
 and its contributors under the MIT License. See LICENSE.
 Upstream project: https://github.com/NousResearch/hermes-agent
 OpenFrogNano trajectory runtime adaptations by Tiiny AI and contributors.
+
+The run_solver_episode function in runners/xml_tools.py and
+tests/test_solver_context.py were adapted from OpenFrogNano-TaskPilot
+(taskpilot/adapters/hermes_server.py and tests/test_solver_context.py at
+ad551a2). These portions are distributed under the Apache License, Version 2.0.
+See LICENSES/Apache-2.0.txt.
+
+OpenFrogNano-TaskPilot
+Copyright (c) 2026, Tiiny AI. All rights reserved.

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from the TaskPilot solver contract tests to use the shared Hermes runner.
 """Verify strict solver history and budget exits with the real parsers."""
 
 from copy import deepcopy

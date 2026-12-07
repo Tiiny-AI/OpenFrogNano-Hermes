@@ -8,8 +8,8 @@ version = "0.2.0"
 description = "Hermes trajectory runtime for OpenFrogNano training and task synthesis"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
-license = "MIT"
-license-files = ["LICENSE", "NOTICE"]
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "LICENSES/Apache-2.0.txt"]
 dependencies = [
     "openai==2.24.0",
     "httpx[socks]==0.28.1",
