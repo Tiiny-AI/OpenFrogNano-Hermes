@@ -1,5 +1,5 @@
 """Docker SWE sandbox and its shell transport."""
 
-from tools.environments.base import BaseEnvironment
+from sandbox.base import BaseEnvironment
 
 __all__ = ["BaseEnvironment"]

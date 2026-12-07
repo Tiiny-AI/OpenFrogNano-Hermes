@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Callable
 
-from toolsets import TOOLSETS
+from tools.catalog import TOOLSETS
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +109,7 @@ class ToolRegistry:
             # See model_tools._sanitize_tool_error for rationale.
             raw = f"Tool execution failed: {type(e).__name__}: {e}"
             try:
-                from model_tools import _sanitize_tool_error
+                from tools.dispatch import _sanitize_tool_error
                 sanitized = _sanitize_tool_error(raw)
             except Exception:
                 sanitized = raw  # defensive: never let the sanitizer block error propagation

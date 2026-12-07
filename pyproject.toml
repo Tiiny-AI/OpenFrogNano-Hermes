@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openfrognano-hermes"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hermes trajectory runtime for OpenFrogNano training and task synthesis"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -34,14 +34,11 @@ hermes-trajectory-server = "trajectory_server:main"
 [tool.setuptools]
 py-modules = [
     "hermes_constants", "hermes_logging",
-    "hermes_state", "hermes_state_common", "hermes_state_portability", "hermes_state_schema",
-    "hermes_state_search", "model_tools", "rollout_network_feedback",
-    "toolset_distributions", "toolsets", "trajectory_compression", "trajectory_inputs",
-    "trajectory_responses", "trajectory_server", "trajectory_submission", "trajectory_tool_calls", "utils",
+    "trajectory_server", "utils",
 ]
 
 [tool.setuptools.packages.find]
-include = ["acp_adapter", "agent*", "gateway*", "hermes_cli*", "tools*"]
+include = ["acp_adapter", "agent*", "gateway*", "hermes_cli*", "tools*", "runners*", "sandbox*"]
 namespaces = false
 
 [tool.pytest.ini_options]

@@ -14,7 +14,7 @@ from swe_sandbox.training_preparation import recipe
 
 @pytest.fixture
 def environment(tmp_path, monkeypatch):
-    import tools.terminal_tool as terminal
+    from sandbox import session as terminal
     t = dict(task_id='fixture', docker_image='fixture/source@sha256:'+'a'*64,
              base_commit='b'*40, cwd='/testbed', docker_init_command='pip install -e .',
              patch_export=dict(command='original-export'))

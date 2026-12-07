@@ -10,18 +10,13 @@ from types import SimpleNamespace as NS
 import pytest
 
 import trajectory_server as server
-from trajectory_compression import TrajectoryCompression
+from runners.compression import TrajectoryCompression
 
 
 @pytest.fixture
 def backend(monkeypatch):
-    from agent import context_compressor
     from agent.model_metadata import estimate_messages_tokens_rough
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError('Trajectory summaries must use the episode transport')
-
-    monkeypatch.setattr(context_compressor, 'call_llm', forbidden)
     state = NS(requests=[], counts=Counter(), mode='success', events=[], thinking=None)
 
     class Handler(BaseHTTPRequestHandler):
@@ -250,7 +245,7 @@ def test_taskpilot_generator_adapter_uses_real_server_compression(backend, monke
 
 
 def test_summary_cannot_continue_past_episode_deadline(backend, monkeypatch):
-    import trajectory_compression as compression
+    import runners.compression as compression
     clock = [0.0]
     monkeypatch.setattr(compression, 'time', NS(monotonic=lambda: clock[0]))
     calls = []

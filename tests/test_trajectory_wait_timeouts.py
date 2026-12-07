@@ -154,7 +154,7 @@ def test_patch_export_timeout_exception_keeps_a_structured_marker(monkeypatch):
 
 @pytest.mark.parametrize('timeout', [True, False])
 def test_patch_export_preserves_only_recognized_timeout_markers(monkeypatch, timeout):
-    from tools import terminal_tool
+    from sandbox import session as terminal_tool
     output = '[Command timed out after 300s]' if timeout else 'ordinary program exit'
     env = NS(execute=lambda *args, **kwargs: dict(returncode=124, output=output))
     monkeypatch.setattr(terminal_tool, 'get_active_env', lambda _: env)

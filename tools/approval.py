@@ -2456,7 +2456,7 @@ def prompt_dangerous_approval(command: str, description: str,
     # not input(), producing an invisible 60s deadlock (issue #15216).
     # Deny fast and log loudly instead so the caller can surface a real
     # error to the agent. Any thread that needs interactive approval must
-    # install a callback via tools.terminal_tool.set_approval_callback()
+    # install a callback via tools.terminal.set_approval_callback()
     # before reaching this point (see delegate_tool.py, run_agent.py
     # _execute_tool_calls_concurrent / _spawn_background_review for the
     # established pattern).
@@ -2846,7 +2846,7 @@ def _run_approval_gate(
             to the user (redacted by ``prompt_dangerous_approval``).
         approval_callback: Optional CLI prompt callback. When ``None`` the
             per-thread callback registered via
-            ``tools.terminal_tool.set_approval_callback`` is used.
+            ``tools.terminal.set_approval_callback`` is used.
         cron_deny_message: Message returned when a cron job hits this gate
             under ``cron_mode: deny``.
         autoapprove_log_prefix: Log line prefix for the non-interactive
@@ -2876,7 +2876,7 @@ def _run_approval_gate(
 
     if approval_callback is None:
         try:
-            from tools.terminal_tool import _get_approval_callback
+            from tools.terminal import _get_approval_callback
             approval_callback = _get_approval_callback()
         except Exception:
             approval_callback = None
@@ -3294,7 +3294,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
     timeout = _get_approval_timeout()
 
     try:
-        from tools.environments.base import touch_activity_if_due
+        from sandbox.base import touch_activity_if_due
     except Exception:  # pragma: no cover
         touch_activity_if_due = None
 

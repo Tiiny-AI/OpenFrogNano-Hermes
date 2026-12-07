@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-import rollout_network_feedback as feedback
+import sandbox.network_feedback as feedback
 import trajectory_server as server
-from tools import terminal_tool
+from sandbox import session as terminal_tool
 
 
 def _line(timestamp, ip, host, result="TCP_DENIED/403", method="CONNECT", elapsed_ms=0):

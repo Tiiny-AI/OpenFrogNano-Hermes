@@ -30,11 +30,24 @@ curl --fail http://127.0.0.1:8765/v1/rollout_capabilities
 
 With the sample config, the second response reports `tool_timeout_override: true`, `pip_index_host: "pypi.tuna.tsinghua.edu.cn"`, and `pip_extra_index_disabled: true`. Deploy on a trusted worker. If remote clients need access, bind a private interface and provision the same bearer token to those clients. Authorized rollout requests can execute commands and select Docker workspaces on that host.
 
+## Runtime layout
+
+| Location | Responsibility |
+| --- | --- |
+| `trajectory_server.py` | HTTP endpoints, concurrent request dispatch and service bindings |
+| `runners/xml_tools.py` | RL XML episodes and the full-history TaskPilot solver policy |
+| `runners/openai_tools.py` | Teacher episodes with Chat Completions or Responses |
+| `runners/compression.py`, `runners/submission.py` | Request-scoped context compression and artifact receipts |
+| `sandbox/docker.py`, `sandbox/session.py`, `sandbox/processes.py` | Docker lifecycle, workspace ownership and background jobs |
+| `tools/terminal.py`, `tools/process.py`, `tools/files.py` | Model-facing shell, process and file operations |
+
+Dedicated services install their adapters before serving requests. The Python integration API is `trajectory_server.service`. TaskPilot installs `service.run_solver` in the XML slot for its solver host. Its generator wraps client setup and patch export and registers its submission validator. The RL eval adapter wraps rollout dispatch, task registration, tool execution and sandbox cleanup. Bindings address the same live functions as existing Weave tracing. HTTP clients continue to use the rollout and capability endpoints.
+
 ## Connect the callers
 
 - **RL training.** Set `HERMES_TRAIN_SERVER_URL` to the service base URL reachable from the rollout workers, and set `HERMES_TRAJECTORY_SERVER_TOKEN` in their environment. The RL adapter sends `POST /v1/trajectory_rollouts`. For a prepared catalog, install the SDK package at `packages/swe-sandbox` in the service environment so Hermes can import `swe_sandbox`. A named rollout network policy requires an existing host-managed proxy, Docker network and policy receipt. Hermes checks these at task registration and preserves the configured pip indexes when it applies the policy.
 - **RL asynchronous evaluation.** The RL repository supplies the cancellation and capability wrapper. In an environment with both packages installed, start the eval process with `python -m molt.cli.eval_service --kind hermes --module trajectory_server -- serve --host 127.0.0.1 --port 8766` and point `HERMES_EVAL_SERVER_URL` at that process.
-- **TaskPilot.** Install the companion checkout with `python -m pip install ../OpenFrogNano-TaskPilot`. For a dedicated solver, set `HERMES_REPO` to this checkout and start TaskPilot's wrapper with an isolated config. Its generator adapter installs the issue-first validator and advertises protocol v2. TaskPilot's traced generator launcher additionally requires its Weave harness.
+- **TaskPilot.** Install the companion checkout with `python -m pip install ../OpenFrogNano-TaskPilot`. For a dedicated solver, set `HERMES_REPO` to this checkout and start TaskPilot's wrapper with an isolated config. Its generator adapter installs the issue-first validator and advertises protocol v2. Both services also support an installed Hermes wheel. TaskPilot's traced generator launcher additionally requires its Weave harness.
 
 Example solver launch from this repository, with the virtual environment active and the bearer token set:
 
@@ -61,4 +74,4 @@ OPENFROGNANO_TEST_IMAGE=my-local-swe-image:tag HERMES_HOME="$(mktemp -d)" \
 
 The import starts from Hermes Agent's `frognano` branch at `98777fe3a4af85fdeb93133ce084130a98bf0454`. It also includes the branch working tree's rollout changes for pip index propagation, independent tool timeout handling, prepared-image fallback, proxy diagnostics, and artifact submission. The associated regressions ship under `tests/`.
 
-This distribution packages the Python runtime needed by the OpenFrogNano SWE runners. Shared prompt and image-input helpers from the upstream trajectory lab and batch runner live in `trajectory_inputs.py`. The desktop app, messaging gateways as services, general AIAgent batch runner, unrelated tool distributions, and training artifacts are outside the distribution. Hermes Agent's MIT license and upstream attribution accompany this release. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+This distribution packages the Python runtime needed by the OpenFrogNano SWE runners. Shared prompt and image-input helpers live in `runners/inputs.py`. The desktop app, messaging gateways as services, general AIAgent batch runner, unrelated tool distributions, and training artifacts are outside the distribution. Hermes Agent's MIT license and upstream attribution accompany this release. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

@@ -1023,7 +1023,7 @@ class BaseEnvironment(ABC):
         # Some callers (spawn_via_env) already produce shell-safe wrappers and
         # pass rewrite_compound_background=False.
         if rewrite_compound_background:
-            from tools.terminal_tool import _rewrite_compound_background
+            from tools.terminal import _rewrite_compound_background
             exec_command = _rewrite_compound_background(exec_command)
         effective_timeout = timeout or self.timeout
         effective_cwd = cwd or self.cwd
@@ -1074,6 +1074,6 @@ class BaseEnvironment(ABC):
 
     def _prepare_command(self, command: str) -> tuple[str, str | None]:
         """Transform sudo commands if SUDO_PASSWORD is available."""
-        from tools.terminal_tool import _transform_sudo_command
+        from tools.terminal import _transform_sudo_command
 
         return _transform_sudo_command(command)

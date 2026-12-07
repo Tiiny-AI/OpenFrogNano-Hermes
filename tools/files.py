@@ -212,7 +212,7 @@ def _registered_task_cwd_override(task_id: str = "default") -> str | None:
     read that raw override before falling back to the collapsed container key.
     """
     try:
-        from tools.terminal_tool import resolve_task_overrides
+        from sandbox.session import resolve_task_overrides
 
         overrides = resolve_task_overrides(task_id)
     except Exception:
@@ -242,7 +242,7 @@ def _authoritative_workspace_root(task_id: str = "default") -> str | None:
     case callers fall back to the process cwd.
     """
     try:
-        from tools.terminal_tool import get_session_cwd
+        from sandbox.session import get_session_cwd
 
         recorded = get_session_cwd(task_id)
     except Exception:
@@ -489,12 +489,8 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
 def _get_container_mirror_prefix_for_task(task_id: str = "default") -> str | None:
     """Return the container-side Hermes mirror prefix for Docker file tools."""
     try:
-        from tools.terminal_tool import (
-            _active_environments,
-            _env_lock,
-            _get_env_config,
-            _resolve_container_task_id,
-        )
+        from sandbox.session import _env_lock, environment_config, _resolve_container_task_id
+        from tools.terminal import _active_environments
 
         container_key = _resolve_container_task_id(task_id)
     except Exception:
@@ -511,7 +507,7 @@ def _get_container_mirror_prefix_for_task(task_id: str = "default") -> str | Non
                 return "/root/.hermes"
             return None
 
-        config = _get_env_config()
+        config = environment_config()
     except Exception:
         return None
 
@@ -789,10 +785,10 @@ def _is_internal_file_tool_content(content: str) -> bool:
 
 
 def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
-    from tools.terminal_tool import _get_env_config, _task_environment
+    from sandbox.session import environment_config, _task_environment
 
     key = task_id or "default"
-    config = _get_env_config()
+    config = environment_config()
     env = _task_environment(key, config, config["timeout"])
     with _file_ops_lock:
         cached = _file_ops_cache.get(key)

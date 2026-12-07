@@ -1,8 +1,6 @@
 """Automatic context window compression for long conversations.
 
-Self-contained class with its own OpenAI client for summarization.
-Uses auxiliary model (cheap/fast) to summarize middle turns while
-protecting head and tail context.
+Summarizes middle turns using the episode transport while protecting head and tail context.
 
 Improvements over v2:
   - Structured summary template with Resolved/Pending question tracking
@@ -25,7 +23,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
-from agent.auxiliary_client import call_llm, _is_connection_error, aux_interrupt_protection
+from agent.connection_errors import _is_connection_error
 from agent.context_engine import ContextEngine, sanitize_memory_context
 from agent.error_classifier import FailoverReason, classify_api_error
 from agent.model_metadata import (
@@ -2098,6 +2096,8 @@ class ContextCompressor(ContextEngine):
         self.api_mode = api_mode
         # Batch callers can keep summaries on their request-scoped transport
         # and enforce the same deadline, credentials and no-retry policy.
+        if summary_call is None:
+            raise ValueError("SWE compression requires the episode summary transport")
         self._summary_call = summary_call
         # Per-model threshold overrides (longest substring match wins).
         # Stored as a plain dict; resolved in _resolve_threshold(), then the
@@ -3650,34 +3650,9 @@ This compaction should PRIORITISE preserving all information related to the focu
             }
             if self.summary_model:
                 call_kwargs["model"] = self.summary_model
-            _aux_provider = ""
-            _aux_model = self.summary_model or ""
-            _aux_context = None
-            try:
-                from agent.auxiliary_client import _resolve_task_provider_model
-
-                if getattr(self, "_summary_call", None) is not None:
-                    _resolved_provider, _resolved_model = self.provider, self.model
-                else:
-                    _resolved_provider, _resolved_model, _, _, _ = _resolve_task_provider_model(
-                        "compression",
-                        model=(self.summary_model or ""),
-                    )
-                _aux_provider = _resolved_provider or ""
-                _aux_model = _resolved_model or _aux_model or self.model or ""
-                if _aux_model == self.model:
-                    _aux_context = self.context_length
-            except Exception:
-                pass
-            # Compression is atomic: protect the in-flight summary call from a
-            # mid-turn gateway interrupt. Without this, an incoming user message
-            # aborts the summary and compression falls back to a degraded static
-            # marker, losing the real handoff (#23975). Re-entrant: a main-model
-            # retry (_generate_summary recursion) re-enters harmlessly.
             _aux_call_start = time.monotonic()
             try:
-                with aux_interrupt_protection():
-                    response = (getattr(self, "_summary_call", None) or call_llm)(**call_kwargs)
+                response = self._summary_call(**call_kwargs)
             finally:
                 self._record_aux_compression_call(
                     prompt_messages=call_kwargs["messages"],
@@ -3686,9 +3661,9 @@ This compaction should PRIORITISE preserving all information related to the focu
                     # use .get() so the telemetry hook never breaks the call.
                     max_tokens=call_kwargs.get("max_tokens"),
                     duration_ms=int((time.monotonic() - _aux_call_start) * 1000),
-                    aux_provider=_aux_provider,
-                    aux_model=_aux_model,
-                    effective_aux_context=_aux_context,
+                    aux_provider=self.provider or "",
+                    aux_model=self.model,
+                    effective_aux_context=self.context_length,
                 )
             # ``_validate_llm_response`` only guarantees ``choices[0].message``
             # exists, not that it's an object with ``.content``. Some
@@ -5241,8 +5216,6 @@ This compaction should PRIORITISE preserving all information related to the focu
         a focused prompt that merges one exchange into the running summary.
         Returns the updated summary text, or ``None`` on failure.
         """
-        from agent.auxiliary_client import call_llm, aux_interrupt_protection
-
         messages = self._build_micro_summary_prompt(
             self._micro_compact_rolling_summary,
             exchange_text,
@@ -5266,8 +5239,7 @@ This compaction should PRIORITISE preserving all information related to the focu
             })
 
         try:
-            with aux_interrupt_protection():
-                response = call_llm(**call_kwargs)
+            response = self._summary_call(**call_kwargs)
         except Exception as exc:
             logger.info("micro-summarization call failed: %s", exc)
             return None

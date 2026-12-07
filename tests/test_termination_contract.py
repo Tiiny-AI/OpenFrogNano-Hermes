@@ -173,7 +173,7 @@ def test_verifier_infrastructure_failure_is_not_a_task_outcome(monkeypatch):
         _fake_openai_response(content=TOOL_CALL, finish_reason="tool_calls") for _ in range(2)
     ])
     monkeypatch.setattr(
-        "tools.terminal_tool.terminal_tool",
+        "tools.terminal.terminal_tool",
         lambda *args, **kwargs: json.dumps({"output": "verifier assets unavailable", "exit_code": 125}),
     )
 

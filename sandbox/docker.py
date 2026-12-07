@@ -18,8 +18,8 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from tools.environments.base import BaseEnvironment, _popen_bash
-from tools.environments.credentials import (
+from sandbox.base import BaseEnvironment, _popen_bash
+from sandbox.credentials import (
     _HERMES_PROVIDER_ENV_BLOCKLIST,
     _is_hermes_internal_secret,
 )
@@ -899,7 +899,7 @@ class DockerEnvironment(BaseEnvironment):
         # Persistent workspace via bind mounts from a configurable host directory
         # (TERMINAL_SANDBOX_DIR, default ~/.hermes/sandboxes/). Non-persistent
         # mode uses tmpfs (ephemeral, fast, gone on cleanup).
-        from tools.environments.base import get_sandbox_dir
+        from sandbox.base import get_sandbox_dir
 
         # User-configured volume mounts (from config.yaml docker_volumes)
         volume_args = []
@@ -1972,6 +1972,22 @@ class DockerEnvironment(BaseEnvironment):
             for d in (self._workspace_dir, self._home_dir):
                 if d:
                     shutil.rmtree(d, ignore_errors=True)
+
+    def remove_and_verify(self):
+        """Remove a one-off workspace and confirm its exact container ID is gone."""
+        container_id = self._container_id
+        self.cleanup(force_remove=True)
+        if not self.wait_for_cleanup(timeout=None):
+            raise RuntimeError("Docker workspace cleanup is pending")
+        if not container_id:
+            raise RuntimeError("Missing Docker container identity for cleanup")
+        result = subprocess.run(
+            [self._docker_exe, "ps", "-aq", "--filter", f"id={container_id}"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode or result.stdout.strip():
+            raise RuntimeError("Docker container removal could not be confirmed")
+
 
     def wait_for_cleanup(self, timeout: float | None = 30.0) -> bool:
         """Block up to *timeout* seconds for the cleanup worker thread.

@@ -22,8 +22,8 @@ from trajectory_server import (
 
 def test_rollout_cleanup_removes_its_task_sandbox(monkeypatch):
     calls = []
-    monkeypatch.setattr("tools.terminal_tool.cleanup_vm", lambda *args, **kwargs: calls.append((args, kwargs)))
-    monkeypatch.setattr("tools.terminal_tool.clear_task_env_overrides", lambda task_id: None)
+    monkeypatch.setattr("sandbox.session.cleanup_vm", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr("sandbox.session.clear_task_env_overrides", lambda task_id: None)
 
     _cleanup_task_environment("rollout-1")
 
@@ -163,7 +163,7 @@ def test_register_task_environment_uses_docker_image_not_image(monkeypatch):
         captured["task_id"] = task_id
         captured["overrides"] = overrides
 
-    monkeypatch.setattr("tools.terminal_tool.register_task_env_overrides", fake_register)
+    monkeypatch.setattr("sandbox.session.register_task_env_overrides", fake_register)
 
     _register_task_environment(
         {
@@ -239,7 +239,7 @@ def test_rollout_id_is_used_for_environment_but_original_task_id_is_preserved(mo
         lambda name, args, **kwargs: json.dumps({"success": True, "output": "ok", "exit_code": 0}),
     )
     monkeypatch.setattr(
-        "tools.terminal_tool.terminal_tool",
+        "tools.terminal.terminal_tool",
         lambda command, **kwargs: verifier_calls.append(kwargs["task_id"])
         or json.dumps({"output": "", "exit_code": 1, "error": None}),
     )
@@ -328,7 +328,7 @@ def test_xml_rollout_injects_preloaded_skill_before_protocol(monkeypatch):
             requests.append(kwargs)
             return _fake_openai_response(content="The presentation is complete.")
 
-    monkeypatch.setattr("tools.terminal_tool.terminal_tool",
+    monkeypatch.setattr("tools.terminal.terminal_tool",
                         lambda *args, **kwargs: json.dumps({"exit_code": 0, "output": ""}))
     monkeypatch.setattr("trajectory_server.OpenAI", FakeOpenAIClient)
     monkeypatch.setattr("trajectory_server.get_tool_definitions", lambda enabled_toolsets, quiet_mode=True: [])

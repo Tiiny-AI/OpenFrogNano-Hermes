@@ -2245,7 +2245,7 @@ def migrate_config(interactive: bool = True, quiet: bool = False) -> Dict[str, A
     # returns [] for an unknown name, so the agent quietly loses tools with no
     # error or warning. Surface it loudly instead. See #38798.
     try:
-        from toolsets import validate_toolset
+        from tools.catalog import validate_toolset
         from hermes_cli.toolset_validation import validate_platform_toolsets
 
         ts_warnings = validate_platform_toolsets(

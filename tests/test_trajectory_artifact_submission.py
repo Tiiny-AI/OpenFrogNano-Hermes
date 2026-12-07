@@ -78,7 +78,7 @@ def offline(monkeypatch):
 
 @pytest.fixture
 def episode(tmp_path, monkeypatch):
-    import tools.terminal_tool as terminal
+    import tools.terminal as terminal
     envs, clients, requests, executed, cleaned = {}, {}, {}, [], []
 
     class LocalEnvironment:
@@ -125,7 +125,7 @@ def episode(tmp_path, monkeypatch):
     monkeypatch.setattr(server, '_cleanup_task_environment', cleaned.append)
     monkeypatch.setattr(server, 'get_tool_definitions', lambda **kwargs: TOOLS)
     monkeypatch.setattr(server, 'handle_function_call', execute)
-    monkeypatch.setattr(terminal, 'get_active_env', envs.get)
+    monkeypatch.setattr('sandbox.session.get_active_env', envs.get)
     monkeypatch.setattr(server, '_openai_client', lambda config: clients[config['model']])
 
     def prepare(replies, *, identity='episode', files=True, api_mode='chat_completions', **overrides):
@@ -250,10 +250,10 @@ def test_nonempty_or_non_json_arguments_never_capture(episode, arguments):
 
 
 def test_submission_initializes_the_bound_environment_through_existing_exporter(episode, monkeypatch):
-    import tools.terminal_tool as terminal
+    import tools.terminal as terminal
     env, run, _ = episode.prepare([chat([call()])])
     active, initializations = {}, []
-    monkeypatch.setattr(terminal, 'get_active_env', active.get)
+    monkeypatch.setattr('sandbox.session.get_active_env', active.get)
     def initialize(command, *, timeout, task_id):
         initializations.append((command, timeout, task_id))
         active[task_id] = env

@@ -8,12 +8,13 @@ import threading
 from typing import Any, Dict, Optional
 
 from acp_adapter.edit_approval import maybe_require_edit_approval
-from tools import file_tools, process_registry, terminal_tool  # register the six handlers
+from tools import files as file_tools, process, terminal  # register the six handlers
+from sandbox.limits import episode_timeouts
 from tools.approval import reset_current_observability_context, set_current_observability_context
 from tools.registry import registry, tool_error
 from tools.schema_sanitizer import sanitize_tool_schemas
 from tools.thread_context import propagate_context_to_thread
-from toolsets import selected_tools
+from tools.catalog import selected_tools
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +376,9 @@ def _coerce_boolean(value: str):
 
 
 def _get_tool_call_timeout() -> Optional[float]:
+    limits = episode_timeouts.get()
+    if limits is not None:
+        return limits.tool
     raw = os.getenv("HERMES_TOOL_CALL_TIMEOUT") or os.getenv("HERMES_MAX_TOOL_CALL_SECONDS")
     if raw is None or raw == "":
         return None

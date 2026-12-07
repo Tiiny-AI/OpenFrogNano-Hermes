@@ -7,10 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-import model_tools
+from tools import dispatch as model_tools
 import trajectory_server
 from tests.test_trajectory_transport import FixtureShell
-from tools import file_tools, process_registry, terminal_tool
+from tools import files as file_tools, process as process_registry
+from sandbox import session as terminal_tool
 
 
 def test_fixed_catalog_and_dispatch():
@@ -32,17 +33,17 @@ def test_fixed_catalog_and_dispatch():
 def test_docker_only(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("TERMINAL_ENV", raising=False)
-    assert terminal_tool._get_env_config()["env_type"] == "docker"
+    assert terminal_tool.environment_config()["env_type"] == "docker"
     for other in ("local", "ssh", "modal", "singularity"):
         with pytest.raises(ValueError, match="Docker SWE"):
             trajectory_server._build_config({"terminal_env": other})
         with pytest.raises(ValueError, match="Docker SWE"):
             terminal_tool.register_task_env_overrides("rejected", {"env_type": other})
         with pytest.raises(ValueError, match="Docker SWE"):
-            terminal_tool._create_environment(other, "", "/", 2)
+            terminal_tool.create_environment(other, "", "/", 2)
     with pytest.raises(ValueError, match="Docker SWE"):
         monkeypatch.setenv("TERMINAL_ENV", "local")
-        terminal_tool._get_env_config()
+        terminal_tool.environment_config()
 
 
 def test_first_file_call_shares_workspace_with_terminal(monkeypatch, tmp_path):
@@ -125,7 +126,7 @@ def test_cleanup_fences_a_file_call_during_creation(monkeypatch):
         return SimpleNamespace(cleanup=lambda *, force_remove: cleaned.set() if force_remove else None,
                                wait_for_cleanup=lambda timeout: cleaned.is_set())
 
-    monkeypatch.setattr(terminal_tool, "_create_environment", create)
+    monkeypatch.setattr(terminal_tool, "create_environment", create)
     terminal_tool.register_task_env_overrides(task, {"docker_image": "fixture"})
     with ThreadPoolExecutor(2) as pool:
         opening = pool.submit(file_tools._get_file_ops, task)
@@ -150,3 +151,60 @@ def test_cleanup_fences_a_file_call_during_creation(monkeypatch):
     assert cleaned.is_set()
     assert terminal_tool.get_active_env(task) is None
     terminal_tool.clear_task_env_overrides(task)
+
+
+@pytest.mark.parametrize("removed,output,code", [(True, "", 0), (False, "", 0), (True, "fixture", 0), (True, "", 1)])
+def test_one_off_container_removal_is_confirmed(monkeypatch, removed, output, code):
+    from sandbox import docker
+
+    events = []
+    env = SimpleNamespace(_container_id="fixture", _docker_exe="docker-fixture")
+    def cleanup(*, force_remove):
+        assert force_remove
+        env._container_id = None
+        events.append("cleanup")
+    def wait(*, timeout):
+        assert timeout is None
+        events.append("wait")
+        return removed
+    def verify(args, **kwargs):
+        assert args == ["docker-fixture", "ps", "-aq", "--filter", "id=fixture"]
+        events.append("verify")
+        return SimpleNamespace(returncode=code, stdout=output)
+    env.cleanup, env.wait_for_cleanup = cleanup, wait
+    monkeypatch.setattr(docker.subprocess, "run", verify)
+    if not removed or output or code:
+        with pytest.raises(RuntimeError):
+            docker.DockerEnvironment.remove_and_verify(env)
+    else:
+        docker.DockerEnvironment.remove_and_verify(env)
+    assert events == (["cleanup", "wait", "verify"] if removed else ["cleanup", "wait"])
+
+
+def test_parallel_rollouts_keep_their_own_tool_deadlines(monkeypatch):
+    from sandbox.limits import episode_timeouts
+    from tools.dispatch import _get_tool_call_timeout
+
+    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    monkeypatch.setenv("TERMINAL_TIMEOUT", "98")
+    monkeypatch.setenv("HERMES_TOOL_CALL_TIMEOUT", "99")
+    barrier = Barrier(2)
+    seen = {}
+
+    def observe(index, task, config):
+        barrier.wait(timeout=5)
+        seen[task["task_id"]] = (terminal_tool.environment_config()["timeout"], _get_tool_call_timeout())
+        return {"success": True}
+
+    api = trajectory_server.service
+    monkeypatch.setattr(api, "run_xml", observe)
+    def rollout(t):
+        payload = dict(tasks=[dict(task_id=str(t), prompt="Check the fixture")], task_contract="legacy",
+                       reward_mode="none", command_timeout=t, tool_call_timeout=t+5)
+        assert api.run_rollouts(payload)["success"]
+        assert episode_timeouts.get() is None
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(rollout, (12, 42)))
+    assert seen == {"12": (12, 17), "42": (42, 47)}
+    assert terminal_tool.environment_config()["timeout"] == 98
+    assert _get_tool_call_timeout() == 99

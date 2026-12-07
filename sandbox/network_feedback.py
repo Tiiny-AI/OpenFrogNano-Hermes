@@ -11,7 +11,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from tools.environments import rollout_egress
+from sandbox import rollout_egress
 
 
 logger = logging.getLogger(__name__)

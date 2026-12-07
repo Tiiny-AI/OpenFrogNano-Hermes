@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tools.environments import rollout_egress as egress
+from sandbox import rollout_egress as egress
 
 
 @pytest.fixture
@@ -28,9 +28,9 @@ def deployment(tmp_path, monkeypatch):
 
 
 def test_original_and_rl_registration_are_separate(deployment, monkeypatch):
-    import rollout_network_feedback as feedback
+    import sandbox.network_feedback as feedback
     import trajectory_server
-    from tools import terminal_tool
+    from sandbox import session as terminal_tool
     monkeypatch.setattr(feedback, '_readers', {})
     monkeypatch.setattr(feedback._ProxyLog, 'ensure_started', lambda self: None)
     monkeypatch.setenv('TERMINAL_DOCKER_ENV', json.dumps({
